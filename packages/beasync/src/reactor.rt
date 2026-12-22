@@ -1,0 +1,314 @@
+//! The thread that waits for the world: it wakes tasks when their time has come or their socket is ready.
+//!
+//! Its state is behind one lock, which no waker is ever called or dropped under.
+
+use std::future::Future;
+use std::io;
+use std::lang::rust::native::{thread, BTreeMap};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::Instant;
+
+use crate::epoll::{Epoll, Event, Interest, ALARM_TOKEN};
+
+/// The longest wait that Linux takes, in milliseconds.
+const MAX_WAIT: u128 = i32::MAX as u128;
+
+pub(crate) struct Reactor {
+    epoll: Epoll,
+    next_id: AtomicU64,
+    state: Mutex<State>,
+}
+
+struct State {
+    /// By deadline, and by id where two are equal.
+    timers: BTreeMap<(Instant, u64), Waker>,
+    sources: BTreeMap<u64, Source>,
+    is_closed: bool,
+}
+
+/// A descriptor in the epoll set, with the futures that wait for it.
+struct Source {
+    descriptor: u32,
+    readers: BTreeMap<u64, Waker>,
+    writers: BTreeMap<u64, Waker>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Direction {
+    Read,
+    Write,
+}
+
+impl Source {
+    fn waiters(&mut self, direction: Direction) -> &mut BTreeMap<u64, Waker> {
+        match direction {
+            Direction::Read => &mut self.readers,
+            Direction::Write => &mut self.writers,
+        }
+    }
+
+    fn interest(&self) -> Interest {
+        Interest { reads: !self.readers.is_empty(), writes: !self.writers.is_empty() }
+    }
+}
+
+impl Reactor {
+    pub(crate) fn start() -> io::Result<Arc<Reactor>> {
+        let reactor = Arc::new(Reactor {
+            epoll: Epoll::new()?,
+            next_id: AtomicU64::new(ALARM_TOKEN + 1),
+            state: Mutex::new(State { timers: BTreeMap::new(), sources: BTreeMap::new(), is_closed: false }),
+        });
+        let own = reactor.clone();
+        thread::Builder::new().spawn(move || own.run())?;
+        Ok(reactor)
+    }
+
+    /// Ends the thread. A timer or a source that is left never wakes anyone.
+    pub(crate) fn close(&self) {
+        self.state.lock().unwrap().is_closed = true;
+        self.epoll.ring();
+    }
+
+    pub(crate) fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn run(&self) {
+        while let Some(timeout) = self.fire_timers() {
+            match self.epoll.wait(timeout) {
+                Ok(events) => {
+                    for event in &events {
+                        self.dispatch(event);
+                    }
+                }
+                Err(error) => panic!("the reactor can't wait for events: {}", error),
+            }
+        }
+    }
+
+    /// Wakes every timer whose time has come, and says how long to wait for the next one. `None` ends the
+    /// thread, and `Some(None)` is a wait with no end.
+    fn fire_timers(&self) -> Option<Option<u32>> {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        let timeout = {
+            let mut state = self.state.lock().unwrap();
+            if state.is_closed {
+                return None;
+            }
+            loop {
+                let next = state.timers.first_key_value().map(|(key, _)| *key);
+                match next {
+                    Some(key) if key.0 <= now => {
+                        if let Some(waker) = state.timers.remove(&key) {
+                            due.push(waker);
+                        }
+                    }
+                    Some(key) => break Some(millis_until(now, key.0)),
+                    None => break None,
+                }
+            }
+        };
+        for waker in due {
+            waker.wake();
+        }
+        Some(timeout)
+    }
+
+    /// Wakes the futures that the event is for, and asks for the next event if others still wait.
+    fn dispatch(&self, event: &Event) {
+        let mut woken = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap();
+            // The source may be gone since Linux wrote the event.
+            let Some(source) = state.sources.get_mut(&event.token) else {
+                return;
+            };
+            if event.reads {
+                take_wakers(&mut source.readers, &mut woken);
+            }
+            if event.writes {
+                take_wakers(&mut source.writers, &mut woken);
+            }
+            let interest = source.interest();
+            if (interest.reads || interest.writes)
+                && self.epoll.arm(source.descriptor, event.token, interest).is_err()
+            {
+                // Nobody would wake them again, so let their next call to the socket report the fault.
+                take_wakers(&mut source.readers, &mut woken);
+                take_wakers(&mut source.writers, &mut woken);
+            }
+        }
+        for waker in woken {
+            waker.wake();
+        }
+    }
+
+    // ---- Timers
+
+    /// Sets the waker of a timer, new or not. The thread is told only if this is now the next one to fire.
+    pub(crate) fn set_timer(&self, deadline: Instant, id: u64, waker: Waker) {
+        let (old, is_next) = {
+            let mut state = self.state.lock().unwrap();
+            let old = state.timers.insert((deadline, id), waker);
+            let next = state.timers.first_key_value().map(|(key, _)| key.1);
+            (old, next == Some(id))
+        };
+        if is_next && old.is_none() {
+            self.epoll.ring();
+        }
+        drop(old);
+    }
+
+    pub(crate) fn remove_timer(&self, deadline: Instant, id: u64) {
+        let waker = self.state.lock().unwrap().timers.remove(&(deadline, id));
+        drop(waker);
+    }
+
+    // ---- Sources
+
+    fn add_source(&self, descriptor: u32) -> io::Result<u64> {
+        let token = self.next_id();
+        let source = Source { descriptor, readers: BTreeMap::new(), writers: BTreeMap::new() };
+        self.state.lock().unwrap().sources.insert(token, source);
+        if let Err(error) = self.epoll.add(descriptor, token) {
+            let source = self.state.lock().unwrap().sources.remove(&token);
+            drop(source);
+            return Err(error);
+        }
+        Ok(token)
+    }
+
+    fn remove_source(&self, token: u64) {
+        let source = self.state.lock().unwrap().sources.remove(&token);
+        if let Some(source) = source {
+            self.epoll.remove(source.descriptor);
+        }
+    }
+
+    /// Puts a waiter in line and asks for an event, both under the lock, so no event falls between them.
+    fn start_waiting(&self, token: u64, direction: Direction, waker: Waker) -> io::Result<u64> {
+        let id = self.next_id();
+        let mut state = self.state.lock().unwrap();
+        let Some(source) = state.sources.get_mut(&token) else {
+            return Err(io::Error::from(io::ErrorKind::NotConnected));
+        };
+        source.waiters(direction).insert(id, waker);
+        let interest = source.interest();
+        let armed = self.epoll.arm(source.descriptor, token, interest);
+        if let Err(error) = armed {
+            let waker = source.waiters(direction).remove(&id);
+            drop(state);
+            drop(waker);
+            return Err(error);
+        }
+        Ok(id)
+    }
+
+    /// Whether the waiter is still in line, with its new waker. An event takes it out.
+    fn keeps_waiting(&self, token: u64, direction: Direction, id: u64, waker: &Waker) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let Some(source) = state.sources.get_mut(&token) else {
+            return false;
+        };
+        let Some(kept) = source.waiters(direction).get_mut(&id) else {
+            return false;
+        };
+        if kept.will_wake(waker) {
+            return true;
+        }
+        let old = std::mem::replace(kept, waker.clone());
+        drop(state);
+        drop(old);
+        true
+    }
+
+    fn stop_waiting(&self, token: u64, direction: Direction, id: u64) {
+        let mut state = self.state.lock().unwrap();
+        let waker = match state.sources.get_mut(&token) {
+            Some(source) => source.waiters(direction).remove(&id),
+            None => None,
+        };
+        drop(state);
+        drop(waker);
+    }
+}
+
+fn take_wakers(waiters: &mut BTreeMap<u64, Waker>, woken: &mut Vec<Waker>) {
+    while let Some((_, waker)) = waiters.pop_first() {
+        woken.push(waker);
+    }
+}
+
+/// Rounded up, so that the thread doesn't spin through the last millisecond before a deadline.
+fn millis_until(now: Instant, deadline: Instant) -> u32 {
+    let nanos = deadline.saturating_duration_since(now).as_nanos();
+    nanos.div_ceil(1_000_000).min(MAX_WAIT) as u32
+}
+
+/// A descriptor's place in the epoll set, which it leaves on drop. Its owner has to drop it before it
+/// closes the descriptor.
+pub(crate) struct Registration {
+    reactor: Arc<Reactor>,
+    token: u64,
+}
+
+impl Registration {
+    pub(crate) fn new(reactor: &Arc<Reactor>, descriptor: u32) -> io::Result<Registration> {
+        Ok(Registration { reactor: reactor.clone(), token: reactor.add_source(descriptor)? })
+    }
+
+    /// Ready once Linux says so. That can be a false alarm, so the caller tries its call again and
+    /// waits again if it would still block.
+    pub(crate) fn ready(&self, direction: Direction) -> Ready<'_> {
+        Ready { registration: self, direction, waiter: None }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.reactor.remove_source(self.token);
+    }
+}
+
+pub(crate) struct Ready<'a> {
+    registration: &'a Registration,
+    direction: Direction,
+    waiter: Option<u64>,
+}
+
+impl Future for Ready<'_> {
+    type Output = io::Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let reactor = &self.registration.reactor;
+        let token = self.registration.token;
+        let direction = self.direction;
+        if let Some(id) = self.waiter {
+            if reactor.keeps_waiting(token, direction, id, context.waker()) {
+                return Poll::Pending;
+            }
+            self.waiter = None;
+            return Poll::Ready(Ok(()));
+        }
+        match reactor.start_waiting(token, direction, context.waker().clone()) {
+            Ok(id) => {
+                self.waiter = Some(id);
+                Poll::Pending
+            }
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+}
+
+impl Drop for Ready<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter {
+            self.registration.reactor.stop_waiting(self.registration.token, self.direction, id);
+        }
+    }
+}

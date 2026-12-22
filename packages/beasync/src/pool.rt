@@ -1,0 +1,175 @@
+//! Threads that run tasks from one queue. A thread starts when a task waits and none is free, up to a
+//! limit, and all of them end with the pool.
+
+use std::collections::VecDeque;
+use std::io;
+use std::lang::rust::native::{thread, BTreeMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+use crate::task::{BoxFuture, Task};
+
+pub(crate) struct Pool {
+    limit: usize,
+    next_id: AtomicU64,
+    state: Mutex<State>,
+    /// A task was queued, or the pool closed. Only idle threads wait for it.
+    queued: Condvar,
+    /// A thread ended. Only `join` waits for it, so it never takes a wake from an idle thread.
+    ended: Condvar,
+}
+
+struct State {
+    ready: VecDeque<Arc<Task>>,
+    /// Every task that is not finished, so that `close` reaches the ones that wait.
+    live: BTreeMap<u64, Arc<Task>>,
+    /// The threads that run or are about to.
+    threads: usize,
+    idle: usize,
+    workers: Vec<thread::ThreadId>,
+    is_closed: bool,
+}
+
+impl Pool {
+    /// It starts the first thread at once. So a later start that Linux refuses loses no task: a running
+    /// thread gets to it.
+    pub(crate) fn start(limit: usize) -> io::Result<Arc<Pool>> {
+        let pool = Arc::new(Pool {
+            limit,
+            next_id: AtomicU64::new(0),
+            state: Mutex::new(State {
+                ready: VecDeque::new(),
+                live: BTreeMap::new(),
+                threads: 1,
+                idle: 0,
+                workers: Vec::new(),
+                is_closed: false,
+            }),
+            queued: Condvar::new(),
+            ended: Condvar::new(),
+        });
+        pool.start_thread()?;
+        Ok(pool)
+    }
+
+    /// The caller has counted the thread in `threads`.
+    fn start_thread(self: &Arc<Self>) -> io::Result<()> {
+        let pool = self.clone();
+        thread::Builder::new().spawn(move || pool.work())?;
+        Ok(())
+    }
+
+    /// On a closed pool the future is dropped at once, which its `JoinHandle` sees as a cancellation.
+    pub(crate) fn spawn(self: &Arc<Self>, future: BoxFuture) -> Arc<Task> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let task = Arc::new(Task::new(id, self.clone(), future));
+        let is_closed = {
+            let mut state = self.state.lock().unwrap();
+            if !state.is_closed {
+                state.live.insert(id, task.clone());
+            }
+            state.is_closed
+        };
+        if is_closed {
+            task.finish();
+        } else {
+            task.schedule();
+        }
+        task
+    }
+
+    pub(crate) fn push(self: &Arc<Self>, task: Arc<Task>) {
+        let needs_thread = {
+            let mut state = self.state.lock().unwrap();
+            state.ready.push_back(task);
+            let needs_thread = state.idle < state.ready.len() && state.threads < self.limit;
+            if needs_thread {
+                state.threads += 1;
+            }
+            needs_thread
+        };
+        self.queued.notify_one();
+        if needs_thread && self.start_thread().is_err() {
+            self.state.lock().unwrap().threads -= 1;
+            // The pool may have closed meanwhile, and `join` counts this thread too.
+            self.ended.notify_all();
+        }
+    }
+
+    pub(crate) fn forget(&self, id: u64) {
+        let (task, is_last) = {
+            let mut state = self.state.lock().unwrap();
+            let task = state.live.remove(&id);
+            (task, state.is_closed && state.live.is_empty())
+        };
+        drop(task);
+        if is_last {
+            self.queued.notify_all();
+        }
+    }
+
+    /// Cancels every task and refuses new ones. The threads end once the last task is dropped.
+    ///
+    /// It drops the tasks in the queue itself, since every thread may be busy for long.
+    pub(crate) fn close(&self) {
+        let live: Vec<Arc<Task>> = {
+            let mut state = self.state.lock().unwrap();
+            state.is_closed = true;
+            state.live.values().cloned().collect()
+        };
+        for task in &live {
+            task.cancel();
+        }
+        self.queued.notify_all();
+        while let Some(task) = self.take_queued() {
+            // It is cancelled, so this polls nothing.
+            task.run();
+        }
+    }
+
+    fn take_queued(&self) -> Option<Arc<Task>> {
+        self.state.lock().unwrap().ready.pop_front()
+    }
+
+    /// Waits until every thread of a closed pool has ended. A thread of the pool can't wait for itself,
+    /// so there it returns at once.
+    pub(crate) fn join(&self) {
+        let this = thread::current().id();
+        let mut state = self.state.lock().unwrap();
+        if state.workers.iter().any(|worker| *worker == this) {
+            return;
+        }
+        while state.threads > 0 {
+            state = self.ended.wait(state).unwrap();
+        }
+    }
+
+    fn work(&self) {
+        let this = thread::current().id();
+        self.state.lock().unwrap().workers.push(this);
+        while let Some(task) = self.next() {
+            task.run();
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            state.workers.retain(|worker| *worker != this);
+            state.threads -= 1;
+        }
+        self.ended.notify_all();
+    }
+
+    fn next(&self) -> Option<Arc<Task>> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(task) = state.ready.pop_front() {
+                return Some(task);
+            }
+            if state.is_closed && state.live.is_empty() {
+                return None;
+            }
+            state.idle += 1;
+            state = self.queued.wait(state).unwrap();
+            state.idle -= 1;
+        }
+    }
+}

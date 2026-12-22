@@ -1,0 +1,202 @@
+//! A queue of values between tasks, with room for a fixed number, so a fast sender waits for a slow receiver.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::sync::{Semaphore, TryAcquireError};
+
+/// A channel with room for `capacity` values. Both ends can be cloned, and each value goes to one receiver.
+///
+/// It panics if `capacity` is 0.
+pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
+    assert!(capacity > 0, "the capacity of a channel is zero");
+    let shared = Arc::new(Shared {
+        queue: Mutex::new(Queue { values: VecDeque::new(), is_abandoned: false }),
+        room: Semaphore::new(capacity),
+        filled: Semaphore::new(0),
+        senders: AtomicUsize::new(1),
+        receivers: AtomicUsize::new(1),
+    });
+    (Sender { shared: shared.clone() }, Receiver { shared })
+}
+
+struct Queue<T> {
+    values: VecDeque<T>,
+    /// The last receiver is gone. It is set under the lock that a send needs, so no value comes in after it.
+    is_abandoned: bool,
+}
+
+struct Shared<T> {
+    queue: Mutex<Queue<T>>,
+    /// A permit for each value that still fits. Closed once the last receiver is gone.
+    room: Semaphore,
+    /// A permit for each value in the queue. Closed once the last sender is gone.
+    filled: Semaphore,
+    senders: AtomicUsize,
+    receivers: AtomicUsize,
+}
+
+impl<T> Shared<T> {
+    /// The caller has taken a permit of `room`. It gets the value back if every receiver has gone since.
+    fn push(&self, value: T) -> Result<(), T> {
+        {
+            let mut queue = self.queue.lock().unwrap();
+            if queue.is_abandoned {
+                return Err(value);
+            }
+            queue.values.push_back(value);
+        }
+        self.filled.add_permits(1);
+        Ok(())
+    }
+
+    fn pop(&self) -> Option<T> {
+        let value = self.queue.lock().unwrap().values.pop_front();
+        if value.is_some() {
+            self.room.add_permits(1);
+        }
+        value
+    }
+}
+
+/// The value that could not be sent, since every receiver is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SendError<T>(pub T);
+
+impl<T> fmt::Display for SendError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "every receiver of the channel is gone")
+    }
+}
+
+/// Why `Sender::try_send` did not send, with the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TrySendError<T> {
+    /// The channel has no room now.
+    Full(T),
+    /// Every receiver is gone.
+    Closed(T),
+}
+
+impl<T> fmt::Display for TrySendError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TrySendError::Full(_) => write!(f, "the channel is full"),
+            TrySendError::Closed(_) => write!(f, "every receiver of the channel is gone"),
+        }
+    }
+}
+
+/// Why `Receiver::try_recv` gave no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TryRecvError {
+    /// The channel holds no value now.
+    Empty,
+    /// Every sender is gone, and every value was received.
+    Closed,
+}
+
+impl fmt::Display for TryRecvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TryRecvError::Empty => write!(f, "the channel is empty"),
+            TryRecvError::Closed => write!(f, "every sender of the channel is gone"),
+        }
+    }
+}
+
+pub struct Sender<T> {
+    shared: Arc<Shared<T>>,
+}
+
+impl<T> Sender<T> {
+    /// Waits for room and sends. A call that is dropped before it is ready has sent nothing, and drops the
+    /// value with it. To keep the value, use `try_send`.
+    pub async fn send(&self, value: T) -> Result<(), SendError<T>> {
+        match self.shared.room.acquire().await {
+            Ok(permit) => permit.forget(),
+            Err(_) => return Err(SendError(value)),
+        }
+        self.shared.push(value).map_err(SendError)
+    }
+
+    /// Sends if there is room now.
+    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+        match self.shared.room.try_acquire() {
+            Ok(permit) => permit.forget(),
+            Err(TryAcquireError::NoPermits) => return Err(TrySendError::Full(value)),
+            Err(TryAcquireError::Closed) => return Err(TrySendError::Closed(value)),
+        }
+        self.shared.push(value).map_err(TrySendError::Closed)
+    }
+}
+
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Sender<T> {
+        self.shared.senders.fetch_add(1, Ordering::SeqCst);
+        Sender { shared: self.shared.clone() }
+    }
+}
+
+impl<T> Drop for Sender<T> {
+    fn drop(&mut self) {
+        if self.shared.senders.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.shared.filled.close();
+        }
+    }
+}
+
+pub struct Receiver<T> {
+    shared: Arc<Shared<T>>,
+}
+
+impl<T> Receiver<T> {
+    /// Waits for the next value. `None` means that every sender is gone and the channel is empty.
+    ///
+    /// A call that is dropped before it is ready loses no value.
+    pub async fn recv(&self) -> Option<T> {
+        // After the last send the permits no longer matter: what is left goes to whoever asks first.
+        if let Ok(permit) = self.shared.filled.acquire().await {
+            permit.forget();
+        }
+        self.shared.pop()
+    }
+
+    /// The next value if there is one now.
+    pub fn try_recv(&self) -> Result<T, TryRecvError> {
+        let missing = match self.shared.filled.try_acquire() {
+            Ok(permit) => {
+                permit.forget();
+                TryRecvError::Closed
+            }
+            Err(TryAcquireError::NoPermits) => return Err(TryRecvError::Empty),
+            Err(TryAcquireError::Closed) => TryRecvError::Closed,
+        };
+        self.shared.pop().ok_or(missing)
+    }
+}
+
+impl<T> Clone for Receiver<T> {
+    fn clone(&self) -> Receiver<T> {
+        self.shared.receivers.fetch_add(1, Ordering::SeqCst);
+        Receiver { shared: self.shared.clone() }
+    }
+}
+
+impl<T> Drop for Receiver<T> {
+    fn drop(&mut self) {
+        if self.shared.receivers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            // Nobody can receive what is left, so it is dropped now, outside the lock.
+            let left = {
+                let mut queue = self.shared.queue.lock().unwrap();
+                queue.is_abandoned = true;
+                std::mem::take(&mut queue.values)
+            };
+            drop(left);
+            self.shared.room.close();
+        }
+    }
+}

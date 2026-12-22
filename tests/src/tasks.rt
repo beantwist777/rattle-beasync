@@ -1,0 +1,191 @@
+use std::future::pending;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Duration;
+
+use beasync::sync::channel::channel;
+use beasync::{block_on, time, yield_now, Cancelled, Runtime};
+
+use crate::support::{counter, read, CountsDrop};
+
+pub fn run() {
+    many_tasks();
+    tasks_run_at_once();
+    a_cancel_drops_the_future_first();
+    a_dropped_handle_detaches();
+    the_end_of_a_runtime();
+    a_runtime_inside_its_own_task();
+    blocking_calls();
+    a_blocking_call_that_never_began();
+    assert!(Runtime::with_workers(0).is_err());
+}
+
+fn many_tasks() {
+    let runtime = Runtime::new().unwrap();
+    let handle = runtime.handle().clone();
+    let sum = block_on(async move {
+        let mut tasks = Vec::new();
+        for number in 0..10_000u64 {
+            tasks.push(handle.spawn(async move {
+                if number % 3 == 0 {
+                    yield_now().await;
+                }
+                number
+            }));
+        }
+        let mut sum = 0;
+        for task in tasks {
+            sum += task.await.unwrap();
+        }
+        sum
+    });
+    assert_eq!(sum, 10_000 * 9_999 / 2);
+}
+
+/// Each task blocks its thread until the others have come, which they can't on one thread.
+fn tasks_run_at_once() {
+    let runtime = Runtime::with_workers(3).unwrap();
+    let barrier = Arc::new(Barrier::new(3));
+    let mut tasks = Vec::new();
+    for _ in 0..3 {
+        let barrier = barrier.clone();
+        tasks.push(runtime.handle().spawn(async move {
+            barrier.wait();
+        }));
+    }
+    for task in tasks {
+        assert!(block_on(task).is_ok());
+    }
+}
+
+fn a_cancel_drops_the_future_first() {
+    let runtime = Runtime::with_workers(2).unwrap();
+    for turn in 0..500 {
+        let drops = counter();
+        let guard = CountsDrop(drops.clone());
+        let task = runtime.handle().spawn(async move {
+            let _guard = guard;
+            pending::<()>().await;
+        });
+        // Both a task that waits and one that was never polled.
+        if turn % 2 == 0 {
+            thread::yield_now();
+        }
+        task.cancel();
+        assert_eq!(block_on(task), Err(Cancelled));
+        assert_eq!(read(&drops), 1);
+    }
+
+    let task = runtime.handle().spawn(async { 5 });
+    while !task.is_finished() {
+        thread::yield_now();
+    }
+    task.cancel();
+    assert_eq!(block_on(task), Ok(5));
+}
+
+fn a_dropped_handle_detaches() {
+    let runtime = Runtime::with_workers(1).unwrap();
+    let (sender, receiver) = channel(1);
+    drop(runtime.handle().spawn(async move {
+        yield_now().await;
+        assert!(sender.send(1).await.is_ok());
+    }));
+    assert_eq!(block_on(receiver.recv()), Some(1));
+}
+
+fn the_end_of_a_runtime() {
+    for _ in 0..50 {
+        let runtime = Runtime::with_workers(3).unwrap();
+        let handle = runtime.handle().clone();
+        let drops = counter();
+        let mut tasks = Vec::new();
+        for number in 0..30 {
+            let guard = CountsDrop(drops.clone());
+            let inner = handle.clone();
+            tasks.push(handle.spawn(async move {
+                let _guard = guard;
+                match number % 3 {
+                    0 => pending::<()>().await,
+                    1 => time::sleep(&inner, Duration::from_secs(3600)).await,
+                    _ => loop {
+                        yield_now().await;
+                    },
+                }
+            }));
+        }
+        drop(runtime);
+        // The drop has waited for each of them.
+        assert_eq!(read(&drops), 30);
+        for task in tasks {
+            assert_eq!(block_on(task), Err(Cancelled));
+        }
+        assert_eq!(block_on(handle.spawn(async { 1 })), Err(Cancelled));
+        assert_eq!(block_on(handle.spawn_blocking(|| 1)), Err(Cancelled));
+    }
+}
+
+fn a_runtime_inside_its_own_task() {
+    let runtime = Runtime::with_workers(1).unwrap();
+    let handle = runtime.handle().clone();
+    let task = handle.spawn(async move {
+        drop(runtime);
+        3
+    });
+    // It was running when the runtime ended, and came to its end in that same poll.
+    assert_eq!(block_on(task), Ok(3));
+    assert_eq!(block_on(handle.spawn(async { 1 })), Err(Cancelled));
+}
+
+/// Every blocking thread is busy when the runtime ends, so none of them can drop the call that waits.
+fn a_blocking_call_that_never_began() {
+    const THREADS: usize = 512;
+    let runtime = Runtime::with_workers(1).unwrap();
+    let handle = runtime.handle().clone();
+    let begun = counter();
+    let gate = Arc::new(Barrier::new(THREADS + 1));
+    let mut busy = Vec::new();
+    for _ in 0..THREADS {
+        let (begun, gate) = (begun.clone(), gate.clone());
+        busy.push(handle.spawn_blocking(move || {
+            begun.fetch_add(1, Ordering::SeqCst);
+            gate.wait();
+        }));
+    }
+    while read(&begun) < THREADS {
+        thread::yield_now();
+    }
+    let drops = counter();
+    let guard = CountsDrop(drops.clone());
+    let waiting = handle.spawn_blocking(move || drop(guard));
+    drop(runtime);
+    assert_eq!(read(&drops), 1);
+    assert_eq!(block_on(waiting), Err(Cancelled));
+    gate.wait();
+    // What had begun comes to its end, and its result still arrives.
+    for call in busy {
+        assert_eq!(block_on(call), Ok(()));
+    }
+}
+
+fn blocking_calls() {
+    let runtime = Runtime::with_workers(1).unwrap();
+    let handle = runtime.handle().clone();
+    // Together they need 20 threads, and the one worker stays free meanwhile.
+    let barrier = Arc::new(Barrier::new(20));
+    let done = counter();
+    let mut calls = Vec::new();
+    for _ in 0..20 {
+        let (barrier, done) = (barrier.clone(), done.clone());
+        calls.push(handle.spawn_blocking(move || {
+            barrier.wait();
+            done.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+    assert_eq!(block_on(handle.spawn(async { 8 })), Ok(8));
+    for call in calls {
+        assert_eq!(block_on(call), Ok(()));
+    }
+    assert_eq!(read(&done), 20);
+}

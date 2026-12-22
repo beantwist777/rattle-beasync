@@ -1,0 +1,110 @@
+use std::future::pending;
+use std::time::{Duration, Instant};
+
+use beasync::time::{interval, sleep, sleep_until, timeout, Elapsed};
+use beasync::{block_on, join_all, Handle, Runtime};
+
+use crate::support::{counter, poll, read, CountsDrop, Wakes};
+
+pub fn run() {
+    let runtime = Runtime::with_workers(2).unwrap();
+    let handle = runtime.handle();
+    never_early(handle);
+    in_the_order_of_their_time(handle);
+    many_timers(handle);
+    timeouts(handle);
+    ticks(handle);
+}
+
+fn never_early(handle: &Handle) {
+    for millis in [0u64, 1, 5, 20] {
+        let duration = Duration::from_millis(millis);
+        let start = Instant::now();
+        block_on(sleep(handle, duration));
+        assert!(start.elapsed() >= duration);
+    }
+    block_on(sleep_until(handle, Instant::now()));
+
+    // The time runs from the call, so what waits in between counts.
+    let start = Instant::now();
+    let first = sleep(handle, Duration::from_millis(300));
+    let second = sleep(handle, Duration::from_millis(300));
+    block_on(first);
+    block_on(second);
+    assert!(start.elapsed() < Duration::from_millis(590));
+
+    let wakes = Wakes::new();
+    let mut forever = Box::pin(sleep(handle, Duration::MAX));
+    assert!(poll(&mut forever, &wakes).is_pending());
+}
+
+/// A shorter timer that comes later has to end the wait for a longer one.
+fn in_the_order_of_their_time(handle: &Handle) {
+    let (sender, receiver) = beasync::sync::channel::channel(3);
+    for millis in [90u64, 10, 50] {
+        let (sender, inner) = (sender.clone(), handle.clone());
+        handle.spawn(async move {
+            sleep(&inner, Duration::from_millis(millis)).await;
+            assert!(sender.send(millis).await.is_ok());
+        });
+    }
+    drop(sender);
+    let mut order = Vec::new();
+    while let Some(millis) = block_on(receiver.recv()) {
+        order.push(millis);
+    }
+    assert_eq!(order, vec![10, 50, 90]);
+}
+
+fn many_timers(handle: &Handle) {
+    let start = Instant::now();
+    let mut tasks = Vec::new();
+    for number in 0..2_000u64 {
+        let inner = handle.clone();
+        tasks.push(handle.spawn(async move { sleep(&inner, Duration::from_millis(number % 50)).await }));
+    }
+    for task in tasks {
+        assert!(block_on(task).is_ok());
+    }
+    // One after the other they would take 49 seconds.
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+fn timeouts(handle: &Handle) {
+    let drops = counter();
+    let guard = CountsDrop(drops.clone());
+    let late = timeout(handle, Duration::from_millis(5), async move {
+        let _guard = guard;
+        pending::<u8>().await
+    });
+    assert_eq!(block_on(late), Err(Elapsed));
+    assert_eq!(read(&drops), 1);
+    assert_eq!(block_on(timeout(handle, Duration::MAX, async { 4 })), Ok(4));
+    assert_eq!(block_on(timeout(handle, Duration::ZERO, async { 4 })), Ok(4));
+
+    // Timers that are dropped before their time leave the reactor to the others.
+    let mut races = Vec::new();
+    for _ in 0..100 {
+        races.push(timeout(handle, Duration::from_secs(3600), sleep(handle, Duration::from_millis(3))));
+    }
+    for outcome in block_on(join_all(races)) {
+        assert_eq!(outcome, Ok(()));
+    }
+}
+
+fn ticks(handle: &Handle) {
+    let period = Duration::from_millis(20);
+    let mut clock = interval(handle, period);
+    let first = block_on(clock.tick());
+    let second = block_on(clock.tick());
+    assert!(second.duration_since(first) == period);
+
+    // Three ticks are missed here. They don't come in a burst, and the next keeps to the old beat.
+    std::thread::sleep(Duration::from_millis(70));
+    let late = block_on(clock.tick());
+    assert!(late.duration_since(second) == period);
+    let next = block_on(clock.tick());
+    let gap = next.duration_since(first).as_nanos();
+    assert!(gap >= 5 * period.as_nanos());
+    assert_eq!(gap % period.as_nanos(), 0);
+}

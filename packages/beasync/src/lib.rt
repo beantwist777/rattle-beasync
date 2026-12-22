@@ -1,0 +1,35 @@
+//! An async runtime for Rattle.
+//!
+//! The language has `async fn`, `Future`, and `Waker`; this crate has what runs them: a pool of worker
+//! threads, a reactor for timers and sockets, and the primitives tasks talk through.
+//!
+//! Three rules hold everywhere:
+//!
+//! - **No ambient runtime.** What needs a runtime takes its `Handle`. Nothing here is a global, so two
+//!   runtimes never meet, and a signature shows what a function can reach.
+//! - **Dropping a future cancels it.** `JoinHandle::cancel`, `time::timeout`, `race`, and the end of a
+//!   `Runtime` all do just that, and every future of this crate gives back what it held.
+//! - **Everything but the runtime works on any executor.** `sync` and the combinators know only the
+//!   `Waker` they are polled with.
+
+#![dialect(Rust)]
+
+mod combinators;
+mod descriptor;
+mod epoll;
+mod join_handle;
+mod park;
+mod pool;
+mod reactor;
+mod runtime;
+mod task;
+mod wait_queue;
+
+pub mod net;
+pub mod sync;
+pub mod time;
+
+pub use combinators::{join, join_all, race, yield_now, Either};
+pub use join_handle::{Cancelled, JoinHandle};
+pub use park::block_on;
+pub use runtime::{Handle, Runtime};

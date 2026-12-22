@@ -1,0 +1,191 @@
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use beasync::net::{resolve, TcpListener, TcpStream, UdpSocket};
+use beasync::time::{sleep, timeout};
+use beasync::{block_on, join, Handle, Runtime};
+
+pub fn run() {
+    let runtime = Runtime::with_workers(4).unwrap();
+    let handle = runtime.handle();
+    many_clients(handle);
+    more_than_the_buffers_hold(handle);
+    a_reader_served_before_a_writer(handle);
+    ends_and_refusals(handle);
+    a_cancelled_accept(handle);
+    ipv6(handle);
+    datagrams(handle);
+    lookups(handle);
+}
+
+fn any_port() -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+}
+
+async fn echo(stream: TcpStream) {
+    let mut buffer = [0u8; 1024];
+    loop {
+        let count = stream.read(&mut buffer).await.unwrap();
+        if count == 0 {
+            return;
+        }
+        stream.write_all(&buffer[..count]).await.unwrap();
+    }
+}
+
+fn many_clients(handle: &Handle) {
+    let listener = TcpListener::bind(handle, any_port()).unwrap();
+    let address = listener.local_addr().unwrap();
+    let inner = handle.clone();
+    let server = handle.spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            inner.spawn(echo(stream));
+        }
+    });
+    let mut clients = Vec::new();
+    for number in 0..100u8 {
+        let inner = handle.clone();
+        clients.push(handle.spawn(async move {
+            let stream = TcpStream::connect(&inner, address).await.unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), address);
+            for round in 0..20u8 {
+                let sent = [number, round, 7];
+                let mut received = [0u8; 3];
+                stream.write_all(&sent).await.unwrap();
+                stream.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, sent);
+            }
+        }));
+    }
+    for client in clients {
+        assert!(block_on(client).is_ok());
+    }
+    server.cancel();
+    assert!(block_on(server).is_err());
+    // The listener went with its task, so its port is closed.
+    let refused = block_on(TcpStream::connect(handle, address));
+    assert_eq!(refused.err().unwrap().kind(), ErrorKind::ConnectionRefused);
+}
+
+/// One stream is read and written at once, by one task, with far more bytes than Linux keeps for it.
+fn more_than_the_buffers_hold(handle: &Handle) {
+    const SIZE: usize = 8 * 1024 * 1024;
+    let listener = TcpListener::bind(handle, any_port()).unwrap();
+    let address = listener.local_addr().unwrap();
+    handle.spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        echo(stream).await;
+    });
+    let received = block_on(async {
+        let stream = TcpStream::connect(handle, address).await.unwrap();
+        let mut sent = Vec::with_capacity(SIZE);
+        for index in 0..SIZE {
+            sent.push((index % 251) as u8);
+        }
+        let mut received = vec![0u8; SIZE];
+        let (written, read) = join(stream.write_all(&sent), stream.read_exact(&mut received)).await;
+        assert!(written.is_ok() && read.is_ok());
+        received
+    });
+    for (index, byte) in received.iter().enumerate() {
+        assert_eq!(*byte, (index % 251) as u8);
+    }
+}
+
+/// The reader gets its byte and never waits again. The writer, which waited beside it, still has its turn.
+fn a_reader_served_before_a_writer(handle: &Handle) {
+    const SIZE: usize = 8 * 1024 * 1024;
+    let listener = TcpListener::bind(handle, any_port()).unwrap();
+    let address = listener.local_addr().unwrap();
+    block_on(async {
+        let (client, accepted) = join(TcpStream::connect(handle, address), listener.accept()).await;
+        let (client, server) = (Arc::new(client.unwrap()), accepted.unwrap().0);
+        let shared = client.clone();
+        let writer = handle.spawn(async move { shared.write_all(&vec![1u8; SIZE]).await.is_ok() });
+        let reader = handle.spawn(async move {
+            let mut byte = [0u8; 1];
+            client.read_exact(&mut byte).await.unwrap();
+            byte[0]
+        });
+        // By then both wait.
+        sleep(handle, Duration::from_millis(50)).await;
+        server.write_all(&[9]).await.unwrap();
+        assert_eq!(reader.await, Ok(9));
+        let mut received = vec![0u8; SIZE];
+        server.read_exact(&mut received).await.unwrap();
+        assert_eq!(writer.await, Ok(true));
+    });
+}
+
+fn ends_and_refusals(handle: &Handle) {
+    let listener = TcpListener::bind(handle, any_port()).unwrap();
+    let address = listener.local_addr().unwrap();
+    block_on(async {
+        let (client, accepted) = join(TcpStream::connect(handle, address), listener.accept()).await;
+        let (client, (server, peer)) = (client.unwrap(), accepted.unwrap());
+        assert_eq!(client.local_addr().unwrap(), peer);
+        client.write_all(b"ab").await.unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut buffer = [0u8; 4];
+        let short = server.read_exact(&mut buffer).await;
+        assert_eq!(short.err().unwrap().kind(), ErrorKind::UnexpectedEof);
+        assert_eq!(server.read(&mut buffer).await.unwrap(), 0);
+        // The other side is still open.
+        server.write_all(b"cd").await.unwrap();
+        client.read_exact(&mut buffer[..2]).await.unwrap();
+        assert_eq!(&buffer[..2], b"cd");
+    });
+}
+
+/// A wait that was cancelled leaves the socket as good as new.
+fn a_cancelled_accept(handle: &Handle) {
+    let listener = TcpListener::bind(handle, any_port()).unwrap();
+    let address = listener.local_addr().unwrap();
+    block_on(async {
+        for _ in 0..3 {
+            assert!(timeout(handle, Duration::from_millis(2), listener.accept()).await.is_err());
+        }
+        let (client, accepted) = join(TcpStream::connect(handle, address), listener.accept()).await;
+        assert!(client.is_ok() && accepted.is_ok());
+    });
+}
+
+fn ipv6(handle: &Handle) {
+    // A container may have no IPv6.
+    let Ok(listener) = TcpListener::bind(handle, SocketAddr::from((Ipv6Addr::LOCALHOST, 0))) else {
+        println!("skipped: this machine has no IPv6 loopback");
+        return;
+    };
+    let address = listener.local_addr().unwrap();
+    block_on(async {
+        let (client, accepted) = join(TcpStream::connect(handle, address), listener.accept()).await;
+        assert_eq!(client.unwrap().local_addr().unwrap(), accepted.unwrap().1);
+    });
+}
+
+fn datagrams(handle: &Handle) {
+    let server = Arc::new(UdpSocket::bind(handle, any_port()).unwrap());
+    let client = UdpSocket::bind(handle, any_port()).unwrap();
+    let address = server.local_addr().unwrap();
+    let shared = server.clone();
+    let echo = handle.spawn(async move {
+        let mut buffer = [0u8; 64];
+        let (count, sender) = shared.recv_from(&mut buffer).await.unwrap();
+        shared.send_to(&buffer[..count], sender).await.unwrap()
+    });
+    block_on(async {
+        assert_eq!(client.send_to(b"hello", address).await.unwrap(), 5);
+        let mut buffer = [0u8; 64];
+        let (count, sender) = client.recv_from(&mut buffer).await.unwrap();
+        assert_eq!((&buffer[..count], sender), (&b"hello"[..], address));
+        assert_eq!(echo.await, Ok(5));
+    });
+}
+
+fn lookups(handle: &Handle) {
+    let addresses = block_on(resolve(handle, "localhost", 80)).unwrap();
+    assert!(addresses.iter().any(|address| address.ip().is_loopback() && address.port() == 80));
+}

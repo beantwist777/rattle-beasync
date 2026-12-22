@@ -1,0 +1,69 @@
+//! Futures that wait their turn, first come, first served.
+//!
+//! A grant is given to one waiter by name, and stays its own until it takes it. So nobody can overtake it,
+//! and a waiter that is dropped with a grant it never saw can pass it on.
+
+use std::collections::VecDeque;
+use std::lang::rust::native::BTreeSet;
+use std::task::Waker;
+
+pub(crate) struct WaitQueue {
+    next_id: u64,
+    waiting: VecDeque<Waiter>,
+    granted: BTreeSet<u64>,
+}
+
+struct Waiter {
+    id: u64,
+    waker: Waker,
+}
+
+impl WaitQueue {
+    pub(crate) fn new() -> WaitQueue {
+        WaitQueue { next_id: 0, waiting: VecDeque::new(), granted: BTreeSet::new() }
+    }
+
+    pub(crate) fn enqueue(&mut self, waker: Waker) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.waiting.push_back(Waiter { id, waker });
+        id
+    }
+
+    /// Grants the first waiter its turn. The caller wakes it, after it has let go of its lock.
+    pub(crate) fn grant_next(&mut self) -> Option<Waker> {
+        let first = self.waiting.pop_front()?;
+        self.granted.insert(first.id);
+        Some(first.waker)
+    }
+
+    /// Whether `id` had a grant, which is used up.
+    pub(crate) fn take_grant(&mut self, id: u64) -> bool {
+        self.granted.remove(&id)
+    }
+
+    /// Gives back the waker it replaces, to be dropped outside the caller's lock.
+    pub(crate) fn renew(&mut self, id: u64, waker: &Waker) -> Option<Waker> {
+        for waiter in self.waiting.iter_mut() {
+            if waiter.id == id {
+                if waiter.waker.will_wake(waker) {
+                    return None;
+                }
+                return Some(std::mem::replace(&mut waiter.waker, waker.clone()));
+            }
+        }
+        None
+    }
+
+    /// Takes `id` out of the line, and gives back its waker, to be dropped outside the caller's lock.
+    pub(crate) fn remove(&mut self, id: u64) -> Option<Waker> {
+        let index = self.waiting.iter().position(|waiter| waiter.id == id)?;
+        let waiter = self.waiting.remove(index)?;
+        Some(waiter.waker)
+    }
+
+    /// The wakers of all that wait, who then find out by themselves why.
+    pub(crate) fn wakers(&self) -> Vec<Waker> {
+        self.waiting.iter().map(|waiter| waiter.waker.clone()).collect()
+    }
+}

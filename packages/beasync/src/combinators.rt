@@ -1,0 +1,112 @@
+//! Futures made of futures. They run in the task that awaits them, so none needs `Send` or a `Handle`.
+
+use std::future::{poll_fn, Future};
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::pin::{pin, Pin};
+use std::task::Poll;
+
+/// Awaits both at once, and gives both results.
+pub async fn join<A: Future, B: Future>(first: A, second: B) -> (A::Output, B::Output) {
+    let mut first = pin!(first);
+    let mut second = pin!(second);
+    let mut first_output = None;
+    let mut second_output = None;
+    poll_fn(|context| {
+        if first_output.is_none() {
+            if let Poll::Ready(output) = first.as_mut().poll(context) {
+                first_output = Some(output);
+            }
+        }
+        if second_output.is_none() {
+            if let Poll::Ready(output) = second.as_mut().poll(context) {
+                second_output = Some(output);
+            }
+        }
+        if first_output.is_some() && second_output.is_some() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    (first_output.unwrap(), second_output.unwrap())
+}
+
+/// Awaits all at once, and gives the results in the order of `futures`.
+///
+/// Each wake polls every future that is still pending, so spawn tasks in place of more than some dozens.
+pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut slots: Vec<Slot<F>> = Vec::with_capacity(futures.len());
+    for future in futures {
+        slots.push(Slot::Pending(Box::pin(future)));
+    }
+    poll_fn(|context| {
+        let mut is_done = true;
+        for slot in slots.iter_mut() {
+            let output = match slot {
+                Slot::Pending(future) => match future.as_mut().poll(context) {
+                    Poll::Ready(output) => output,
+                    Poll::Pending => {
+                        is_done = false;
+                        continue;
+                    }
+                },
+                Slot::Ready(_) => continue,
+            };
+            *slot = Slot::Ready(output);
+        }
+        if is_done { Poll::Ready(()) } else { Poll::Pending }
+    })
+    .await;
+    let mut outputs = Vec::with_capacity(slots.len());
+    for slot in slots {
+        if let Slot::Ready(output) = slot {
+            outputs.push(output);
+        }
+    }
+    outputs
+}
+
+enum Slot<F: Future> {
+    Pending(Pin<Box<F>>),
+    Ready(F::Output),
+}
+
+/// Which of the two futures of a `race` was ready first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Either<A, B> {
+    First(A),
+    Second(B),
+}
+
+/// Awaits both at once until one is ready, and drops the other, which cancels it.
+///
+/// If both are ready at the same poll, the first wins.
+pub async fn race<A: Future, B: Future>(first: A, second: B) -> Either<A::Output, B::Output> {
+    let mut first = pin!(first);
+    let mut second = pin!(second);
+    poll_fn(|context| {
+        if let Poll::Ready(output) = first.as_mut().poll(context) {
+            return Poll::Ready(Either::First(output));
+        }
+        if let Poll::Ready(output) = second.as_mut().poll(context) {
+            return Poll::Ready(Either::Second(output));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Lets the other tasks have a turn. A long computation in a task awaits it now and then.
+pub async fn yield_now() {
+    let mut has_yielded = false;
+    poll_fn(|context| {
+        if has_yielded {
+            return Poll::Ready(());
+        }
+        has_yielded = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
+}

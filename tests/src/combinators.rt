@@ -1,0 +1,55 @@
+use std::future::{pending, ready};
+
+use beasync::{block_on, join, join_all, race, yield_now, Either};
+
+use crate::support::{counter, poll, read, CountsDrop, Wakes};
+
+pub fn run() {
+    joins();
+    races();
+    yields();
+}
+
+fn joins() {
+    let both = block_on(join(async { 1 }, async {
+        yield_now().await;
+        "two"
+    }));
+    assert_eq!(both, (1, "two"));
+
+    // The first to be ready is not the first in the list.
+    let mut futures = Vec::new();
+    for turns in [3usize, 0, 2, 1] {
+        futures.push(async move {
+            for _ in 0..turns {
+                yield_now().await;
+            }
+            turns
+        });
+    }
+    assert_eq!(block_on(join_all(futures)), vec![3, 0, 2, 1]);
+    assert_eq!(block_on(join_all(Vec::<std::future::Ready<u8>>::new())), Vec::<u8>::new());
+}
+
+fn races() {
+    let drops = counter();
+    let guard = CountsDrop(drops.clone());
+    let winner = block_on(race(
+        async move {
+            let _guard = guard;
+            pending::<u8>().await
+        },
+        async { 2 },
+    ));
+    assert!(winner == Either::Second(2));
+    assert_eq!(read(&drops), 1);
+    assert!(block_on(race(ready(1), ready(2))) == Either::First(1));
+}
+
+fn yields() {
+    let wakes = Wakes::new();
+    let mut future = Box::pin(yield_now());
+    assert!(poll(&mut future, &wakes).is_pending());
+    assert_eq!(wakes.count(), 1);
+    assert!(poll(&mut future, &wakes).is_ready());
+}

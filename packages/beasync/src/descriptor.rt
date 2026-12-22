@@ -1,0 +1,22 @@
+//! The one place that turns a number from Linux into a descriptor that closes itself.
+
+use std::io;
+use std::os::fd::{FromRawFd, OwnedFd};
+
+/// The largest error number that Linux answers, as a negative number.
+const MAX_ERROR: isize = 4095;
+
+/// The answer of a system call, or the error it stands for.
+pub(crate) fn checked(answer: isize) -> io::Result<isize> {
+    if answer < 0 && answer >= -MAX_ERROR {
+        return Err(io::Error::from_raw_os_error(-answer as i32));
+    }
+    Ok(answer)
+}
+
+/// Owns the descriptor that a system call has just made. `answer` has to come from such a call.
+pub(crate) fn own(answer: isize) -> io::Result<OwnedFd> {
+    let descriptor = checked(answer)? as i32;
+    // SAFETY: Linux has just opened this descriptor for the caller, so nothing else owns or closes it.
+    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+}

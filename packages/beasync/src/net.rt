@@ -1,0 +1,45 @@
+//! TCP and UDP. A socket belongs to the runtime whose `Handle` made it.
+//!
+//! Addresses are `SocketAddr`s, so no call here hides a name lookup that blocks. `resolve` does those.
+
+mod connecting;
+mod tcp;
+mod udp;
+
+pub use tcp::{TcpListener, TcpStream};
+pub use udp::UdpSocket;
+
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
+
+use crate::reactor::{Direction, Registration};
+use crate::runtime::Handle;
+
+/// Looks up the addresses of a host, on a thread where that may block.
+pub async fn resolve(handle: &Handle, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let host = host.to_string();
+    let looked_up = handle.spawn_blocking(move || -> io::Result<Vec<SocketAddr>> {
+        Ok((host, port).to_socket_addrs()?.collect())
+    });
+    match looked_up.await {
+        Ok(addresses) => addresses,
+        Err(_) => Err(io::Error::other("the runtime ended during the lookup")),
+    }
+}
+
+/// Makes a call on a socket that doesn't block until it is through, and waits in between.
+///
+/// The call moves data only in the poll that ends this, so dropping it before then loses nothing.
+async fn when_ready<T, F>(registration: &Registration, direction: Direction, mut call: F) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    loop {
+        match call() {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+        registration.ready(direction).await?;
+    }
+}

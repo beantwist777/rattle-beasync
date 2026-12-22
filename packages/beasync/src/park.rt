@@ -1,0 +1,54 @@
+//! Running one future on the calling thread.
+
+use std::future::Future;
+use std::pin::pin;
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+
+/// Runs `future` on this thread until it is ready, and sleeps while it is pending.
+///
+/// It needs no `Runtime`. Inside a task it would hold up a worker thread, so await there instead.
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    let signal = Arc::new(Signal { is_set: Mutex::new(false), changed: Condvar::new() });
+    let waker = Waker::from(signal.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        signal.wait();
+    }
+}
+
+/// A flag to sleep on. `thread::park` would not do: a future that parks the thread itself could take
+/// the wake that was meant for `block_on`.
+struct Signal {
+    is_set: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Signal {
+    fn wait(&self) {
+        let mut is_set = self.is_set.lock().unwrap();
+        while !*is_set {
+            is_set = self.changed.wait(is_set).unwrap();
+        }
+        *is_set = false;
+    }
+
+    fn set(&self) {
+        *self.is_set.lock().unwrap() = true;
+        self.changed.notify_one();
+    }
+}
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.set();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.set();
+    }
+}

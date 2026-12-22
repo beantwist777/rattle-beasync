@@ -1,0 +1,195 @@
+//! A count of permits that tasks wait for. The lock and the channel of this crate are built on it.
+
+use std::fmt;
+use std::future::Future;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll, Waker};
+
+use crate::wait_queue::WaitQueue;
+
+/// The other end is gone, or the semaphore was closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Closed;
+
+impl fmt::Display for Closed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "closed")
+    }
+}
+
+/// Why `Semaphore::try_acquire` gave no permit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TryAcquireError {
+    /// All permits are taken for now.
+    NoPermits,
+    Closed,
+}
+
+impl fmt::Display for TryAcquireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TryAcquireError::NoPermits => write!(f, "no permit is free"),
+            TryAcquireError::Closed => write!(f, "closed"),
+        }
+    }
+}
+
+/// Lets at most so many tasks past at once, in the order they came.
+pub struct Semaphore {
+    state: Mutex<State>,
+}
+
+struct State {
+    /// Free permits. While anyone waits there are none, so nobody can overtake the line.
+    permits: usize,
+    waiters: WaitQueue,
+    is_closed: bool,
+}
+
+impl Semaphore {
+    pub fn new(permits: usize) -> Semaphore {
+        Semaphore { state: Mutex::new(State { permits, waiters: WaitQueue::new(), is_closed: false }) }
+    }
+
+    /// Waits for a permit, which goes back when it is dropped.
+    pub fn acquire(&self) -> Acquire<'_> {
+        Acquire { semaphore: self, waiter: None }
+    }
+
+    /// A permit if one is free now.
+    pub fn try_acquire(&self) -> Result<Permit<'_>, TryAcquireError> {
+        let mut state = self.state.lock().unwrap();
+        if state.is_closed {
+            return Err(TryAcquireError::Closed);
+        }
+        if state.permits == 0 {
+            return Err(TryAcquireError::NoPermits);
+        }
+        state.permits -= 1;
+        Ok(Permit { semaphore: self })
+    }
+
+    /// Adds permits, which go first to those who wait.
+    pub fn add_permits(&self, count: usize) {
+        let mut woken = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap();
+            let mut left = count;
+            while left > 0 {
+                match state.waiters.grant_next() {
+                    Some(waker) => woken.push(waker),
+                    None => {
+                        state.permits += left;
+                        break;
+                    }
+                }
+                left -= 1;
+            }
+        }
+        for waker in woken {
+            waker.wake();
+        }
+    }
+
+    pub fn available_permits(&self) -> usize {
+        self.state.lock().unwrap().permits
+    }
+
+    /// From now on every `acquire` gives `Closed`, also those that wait. Permits that are out stay valid.
+    pub fn close(&self) {
+        let woken: Vec<Waker> = {
+            let mut state = self.state.lock().unwrap();
+            state.is_closed = true;
+            state.waiters.wakers()
+        };
+        for waker in woken {
+            waker.wake();
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().unwrap().is_closed
+    }
+}
+
+/// The future of `Semaphore::acquire`. It joins the line at its first poll, and leaves it when dropped.
+pub struct Acquire<'a> {
+    semaphore: &'a Semaphore,
+    waiter: Option<u64>,
+}
+
+impl<'a> Future for Acquire<'a> {
+    type Output = Result<Permit<'a>, Closed>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Result<Permit<'a>, Closed>> {
+        let semaphore = self.semaphore;
+        let mut state = semaphore.state.lock().unwrap();
+        let Some(id) = self.waiter else {
+            if state.is_closed {
+                return Poll::Ready(Err(Closed));
+            }
+            if state.permits > 0 {
+                state.permits -= 1;
+                return Poll::Ready(Ok(Permit { semaphore }));
+            }
+            self.waiter = Some(state.waiters.enqueue(context.waker().clone()));
+            return Poll::Pending;
+        };
+        let has_grant = state.waiters.take_grant(id);
+        if state.is_closed {
+            // A grant from before the close goes back unused.
+            if has_grant {
+                state.permits += 1;
+            }
+            self.waiter = None;
+            let old = state.waiters.remove(id);
+            drop(state);
+            drop(old);
+            return Poll::Ready(Err(Closed));
+        }
+        if has_grant {
+            self.waiter = None;
+            return Poll::Ready(Ok(Permit { semaphore }));
+        }
+        let old = state.waiters.renew(id, context.waker());
+        drop(state);
+        drop(old);
+        Poll::Pending
+    }
+}
+
+impl Drop for Acquire<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.waiter else {
+            return;
+        };
+        let mut state = self.semaphore.state.lock().unwrap();
+        let had_grant = state.waiters.take_grant(id);
+        let old = state.waiters.remove(id);
+        drop(state);
+        drop(old);
+        if had_grant {
+            self.semaphore.add_permits(1);
+        }
+    }
+}
+
+/// One permit of a `Semaphore`, which goes back when it is dropped.
+pub struct Permit<'a> {
+    semaphore: &'a Semaphore,
+}
+
+impl Permit<'_> {
+    /// Takes the permit out for good, until someone calls `add_permits`.
+    pub fn forget(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.semaphore.add_permits(1);
+    }
+}

@@ -1,0 +1,109 @@
+//! One value, sent once.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+
+use crate::sync::Closed;
+
+/// A sender and a receiver of one value.
+pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
+    let state = Arc::new(Mutex::new(State::Empty(None)));
+    (Sender { state: state.clone() }, Receiver { state })
+}
+
+enum State<T> {
+    /// Not sent yet, with the waker of the receiver once it has waited.
+    Empty(Option<Waker>),
+    Sent(T),
+    /// One end is gone, or the value was received.
+    Closed,
+}
+
+pub struct Sender<T> {
+    state: Arc<Mutex<State<T>>>,
+}
+
+impl<T> Sender<T> {
+    /// Sends the value, or gives it back if the receiver is gone.
+    pub fn send(self, value: T) -> Result<(), T> {
+        let waker = {
+            let mut state = self.state.lock().unwrap();
+            match std::mem::replace(&mut *state, State::Closed) {
+                State::Empty(waker) => {
+                    *state = State::Sent(value);
+                    waker
+                }
+                _ => return Err(value),
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Ok(())
+    }
+
+    /// Whether the receiver is gone, so that work on the value would be for nothing.
+    pub fn is_closed(&self) -> bool {
+        matches!(&*self.state.lock().unwrap(), State::Closed)
+    }
+}
+
+impl<T> Drop for Sender<T> {
+    fn drop(&mut self) {
+        let waker = {
+            let mut state = self.state.lock().unwrap();
+            match &mut *state {
+                State::Empty(waker) => {
+                    let waker = waker.take();
+                    *state = State::Closed;
+                    waker
+                }
+                _ => None,
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// Awaiting it gives the value, or `Closed` if the sender was dropped without sending one.
+pub struct Receiver<T> {
+    state: Arc<Mutex<State<T>>>,
+}
+
+impl<T> Receiver<T> {
+    /// Whether awaiting it doesn't wait.
+    pub(crate) fn is_settled(&self) -> bool {
+        !matches!(&*self.state.lock().unwrap(), State::Empty(_))
+    }
+}
+
+impl<T> Future for Receiver<T> {
+    type Output = Result<T, Closed>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Result<T, Closed>> {
+        let new = context.waker().clone();
+        let mut state = self.state.lock().unwrap();
+        match std::mem::replace(&mut *state, State::Closed) {
+            State::Sent(value) => Poll::Ready(Ok(value)),
+            State::Closed => Poll::Ready(Err(Closed)),
+            State::Empty(old) => {
+                *state = State::Empty(Some(new));
+                drop(state);
+                drop(old);
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<T> Drop for Receiver<T> {
+    fn drop(&mut self) {
+        // What is left in it is dropped after the lock.
+        let left = std::mem::replace(&mut *self.state.lock().unwrap(), State::Closed);
+        drop(left);
+    }
+}

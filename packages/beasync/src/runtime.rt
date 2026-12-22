@@ -1,0 +1,102 @@
+//! The runtime and the handle that reaches it.
+
+use std::future::Future;
+use std::io;
+use std::lang::rust::native::thread;
+use std::sync::Arc;
+
+use crate::join_handle::JoinHandle;
+use crate::pool::Pool;
+use crate::reactor::Reactor;
+
+/// How many threads `Handle::spawn_blocking` may use at once. More calls wait for one to be free.
+const BLOCKING_LIMIT: usize = 512;
+
+/// Worker threads for tasks, threads for blocking calls, and a reactor for timers and sockets.
+///
+/// Dropping it cancels every task and waits until each is dropped, so nothing a task owns outlives it.
+/// It doesn't wait for a blocking call that a thread has taken up.
+///
+/// Drop it outside of tasks. Inside one of its own tasks the drop waits for nothing, since that task would
+/// wait for itself. Inside a task of another runtime it holds up a worker of that one, and two runtimes that
+/// are dropped in each other's tasks wait forever.
+pub struct Runtime {
+    handle: Handle,
+}
+
+impl Runtime {
+    /// One worker for each processor this thread may run on.
+    pub fn new() -> io::Result<Runtime> {
+        Runtime::with_workers(thread::available_parallelism()?.get())
+    }
+
+    /// At most `workers` tasks run at once. With 0 it is an error of the kind `InvalidInput`.
+    pub fn with_workers(workers: usize) -> io::Result<Runtime> {
+        if workers == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a runtime needs at least one worker"));
+        }
+        let reactor = Reactor::start()?;
+        let tasks = match Pool::start(workers) {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                reactor.close();
+                return Err(error);
+            }
+        };
+        let blocking = match Pool::start(BLOCKING_LIMIT) {
+            Ok(blocking) => blocking,
+            Err(error) => {
+                tasks.close();
+                reactor.close();
+                return Err(error);
+            }
+        };
+        Ok(Runtime { handle: Handle { tasks, blocking, reactor } })
+    }
+
+    pub fn handle(&self) -> &Handle {
+        &self.handle
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.handle.blocking.close();
+        self.handle.tasks.close();
+        self.handle.tasks.join();
+        self.handle.reactor.close();
+    }
+}
+
+/// Reaches a `Runtime` from anywhere. A clone is cheap and names the same runtime.
+///
+/// It keeps no runtime alive. Once the `Runtime` is dropped, a spawn gives a cancelled task, and a timer
+/// or a socket never becomes ready.
+#[derive(Clone)]
+pub struct Handle {
+    tasks: Arc<Pool>,
+    blocking: Arc<Pool>,
+    pub(crate) reactor: Arc<Reactor>,
+}
+
+impl Handle {
+    /// Runs `future` as a task of its own, at the same time as the caller.
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        JoinHandle::spawn_on(&self.tasks, future)
+    }
+
+    /// Runs `work` on a thread where it may block, such as for a file, a name lookup, or a long computation.
+    ///
+    /// A cancel before `work` begins drops it. After that it runs to its end.
+    pub fn spawn_blocking<T, F>(&self, work: F) -> JoinHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        JoinHandle::spawn_on(&self.blocking, async move { work() })
+    }
+}

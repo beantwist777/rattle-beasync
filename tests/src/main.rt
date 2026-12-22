@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+
+//! The checks of beasync, as a program, since bell runs no `#[test]` functions. The first
+//! assertion that fails ends it, and a check that hangs ends it too.
+
+use std::process;
+use std::thread;
+use std::time::Duration;
+
+mod combinators;
+mod net;
+mod support;
+mod sync;
+mod tasks;
+mod time;
+
+/// In seconds, far more than all checks take together.
+const PATIENCE: u64 = 120;
+
+fn main() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(PATIENCE));
+        println!("a check hangs");
+        process::exit(1);
+    });
+    combinators::run();
+    sync::run();
+    tasks::run();
+    time::run();
+    net::run();
+    println!("every check passed");
+}

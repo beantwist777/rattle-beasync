@@ -1,0 +1,61 @@
+//! The start of a TCP connection that doesn't block, which `std::net` lacks.
+
+use std::io;
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+
+use crate::descriptor::{checked, own};
+
+const AF_INET: u16 = 2;
+const AF_INET6: u16 = 10;
+
+/// `SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK`
+const STREAM: u32 = 0x8_0801;
+
+/// The size of a `struct sockaddr_in` and of a `struct sockaddr_in6`.
+const V4_SIZE: usize = 16;
+const V6_SIZE: usize = 28;
+
+const INTERRUPTED: isize = -4;
+const IN_PROGRESS: isize = -115;
+
+/// A socket whose connection has begun. Once it is writable, `take_error` says how that went.
+pub(super) fn start(address: SocketAddr) -> io::Result<TcpStream> {
+    let family = if address.is_ipv4() { AF_INET } else { AF_INET6 };
+    let socket = own(linux::socket(family as u32, STREAM, 0))?;
+    let descriptor = socket.as_raw_fd() as u32;
+    let answer = match address {
+        SocketAddr::V4(address) => linux::connect(descriptor, Some(&encode_v4(address)), V4_SIZE as u32),
+        SocketAddr::V6(address) => linux::connect(descriptor, Some(&encode_v6(address)), V6_SIZE as u32),
+    };
+    // An interrupted connection goes on in the background, as one in progress does.
+    if answer != IN_PROGRESS && answer != INTERRUPTED {
+        checked(answer)?;
+    }
+    Ok(TcpStream::from(socket))
+}
+
+fn encode_v4(address: SocketAddrV4) -> [u8; V4_SIZE] {
+    let mut bytes = [0u8; V4_SIZE];
+    put(&mut bytes, 0, &AF_INET.to_le_bytes());
+    put(&mut bytes, 2, &address.port().to_be_bytes());
+    put(&mut bytes, 4, &address.ip().octets());
+    bytes
+}
+
+fn encode_v6(address: SocketAddrV6) -> [u8; V6_SIZE] {
+    let mut bytes = [0u8; V6_SIZE];
+    put(&mut bytes, 0, &AF_INET6.to_le_bytes());
+    put(&mut bytes, 2, &address.port().to_be_bytes());
+    put(&mut bytes, 4, &address.flowinfo().to_le_bytes());
+    put(&mut bytes, 8, &address.ip().octets());
+    put(&mut bytes, 24, &address.scope_id().to_le_bytes());
+    bytes
+}
+
+fn put(bytes: &mut [u8], start: usize, field: &[u8]) {
+    for (offset, byte) in field.iter().enumerate() {
+        bytes[start + offset] = *byte;
+    }
+}

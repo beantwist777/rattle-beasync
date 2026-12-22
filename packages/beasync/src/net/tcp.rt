@@ -1,0 +1,127 @@
+//! TCP listeners and streams.
+
+use std::io::{self, Read, Write};
+use std::net::{self, Shutdown, SocketAddr};
+use std::os::fd::AsRawFd;
+
+use crate::net::{connecting, when_ready};
+use crate::reactor::{Direction, Registration};
+use crate::runtime::Handle;
+
+/// Accepts TCP connections.
+pub struct TcpListener {
+    /// It comes first, so it leaves the epoll set before the socket closes.
+    registration: Registration,
+    socket: net::TcpListener,
+    handle: Handle,
+}
+
+impl TcpListener {
+    /// Listens on `address`. Linux picks the port if it is 0, and `local_addr` tells which.
+    pub fn bind(handle: &Handle, address: SocketAddr) -> io::Result<TcpListener> {
+        let socket = net::TcpListener::bind(address)?;
+        socket.set_nonblocking(true)?;
+        let registration = Registration::new(&handle.reactor, socket.as_raw_fd() as u32)?;
+        Ok(TcpListener { registration, socket, handle: handle.clone() })
+    }
+
+    /// Waits for the next connection, and gives it with the address of its peer.
+    pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        let (socket, peer) = when_ready(&self.registration, Direction::Read, || self.socket.accept()).await?;
+        socket.set_nonblocking(true)?;
+        Ok((TcpStream::new(&self.handle, socket)?, peer))
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+}
+
+/// A TCP connection.
+///
+/// Every method takes `&self`, so one task can read while another writes, through an `Arc` or in a `join`.
+pub struct TcpStream {
+    /// It comes first, so it leaves the epoll set before the socket closes.
+    registration: Registration,
+    socket: net::TcpStream,
+}
+
+impl TcpStream {
+    /// Expects a socket that doesn't block.
+    fn new(handle: &Handle, socket: net::TcpStream) -> io::Result<TcpStream> {
+        let registration = Registration::new(&handle.reactor, socket.as_raw_fd() as u32)?;
+        Ok(TcpStream { registration, socket })
+    }
+
+    pub async fn connect(handle: &Handle, address: SocketAddr) -> io::Result<TcpStream> {
+        let stream = TcpStream::new(handle, connecting::start(address)?)?;
+        loop {
+            stream.registration.ready(Direction::Write).await?;
+            if let Some(error) = stream.socket.take_error()? {
+                return Err(error);
+            }
+            match stream.socket.peer_addr() {
+                Ok(_) => return Ok(stream),
+                // A false alarm: the connection is neither made nor refused yet.
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Reads what is there, at least one byte, and gives the count. 0 means that the peer has ended its side.
+    pub async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        when_ready(&self.registration, Direction::Read, || (&self.socket).read(buffer)).await
+    }
+
+    /// Fills `buffer`. If the peer ends its side before that, it is an error of the kind `UnexpectedEof`.
+    ///
+    /// Bytes that were read are lost if it is dropped before it is ready.
+    pub async fn read_exact(&self, buffer: &mut [u8]) -> io::Result<()> {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            let count = self.read(&mut buffer[filled..]).await?;
+            if count == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            filled += count;
+        }
+        Ok(())
+    }
+
+    /// Writes some of `bytes`, and gives the count.
+    pub async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        when_ready(&self.registration, Direction::Write, || (&self.socket).write(bytes)).await
+    }
+
+    /// Writes all of `bytes`. If it is dropped before it is ready, the peer may have got a part.
+    pub async fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut written = 0;
+        while written < bytes.len() {
+            let count = self.write(&bytes[written..]).await?;
+            if count == 0 {
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            written += count;
+        }
+        Ok(())
+    }
+
+    /// Ends one side or both. After `Shutdown::Write` the peer reads to its end.
+    pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        self.socket.shutdown(how)
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.peer_addr()
+    }
+
+    /// Whether small writes go out at once, in place of waiting to be sent together.
+    pub fn set_nodelay(&self, is_on: bool) -> io::Result<()> {
+        self.socket.set_nodelay(is_on)
+    }
+}

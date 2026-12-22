@@ -1,0 +1,73 @@
+//! The owner's end of a spawned task.
+
+use std::fmt;
+use std::future::Future;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use crate::pool::Pool;
+use crate::sync::oneshot;
+use crate::task::Task;
+
+/// The task was cancelled, or its `Runtime` ended, before it had a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Cancelled;
+
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the task was cancelled")
+    }
+}
+
+/// A spawned task. Awaiting it gives the task's result.
+///
+/// Dropping the handle detaches the task, which runs on, as a thread does whose `JoinHandle` is dropped.
+pub struct JoinHandle<T> {
+    task: Arc<Task>,
+    result: oneshot::Receiver<T>,
+}
+
+impl<T: Send + 'static> JoinHandle<T> {
+    pub(crate) fn spawn_on<F>(pool: &Arc<Pool>, future: F) -> JoinHandle<T>
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
+        let (sender, result) = oneshot::channel();
+        // The future comes before the sender in every order of drops, polled or not. So whoever sees
+        // `Cancelled` knows that the future is gone.
+        let task = pool.spawn(Box::pin(async move {
+            let future = future;
+            let sender = sender;
+            let output = future.await;
+            let _ = sender.send(output);
+        }));
+        JoinHandle { task, result }
+    }
+}
+
+impl<T> JoinHandle<T> {
+    /// Asks for the task's future to be dropped at its next turn. It doesn't wait for that: await the
+    /// handle, which gives `Err(Cancelled)`, or the result if the task was faster.
+    pub fn cancel(&self) {
+        self.task.cancel();
+    }
+
+    /// Whether the future has ended and is dropped, so that awaiting the handle doesn't wait.
+    pub fn is_finished(&self) -> bool {
+        self.result.is_settled()
+    }
+}
+
+impl<T> Future for JoinHandle<T> {
+    type Output = Result<T, Cancelled>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Result<T, Cancelled>> {
+        match Pin::new(&mut self.result).poll(context) {
+            Poll::Ready(Ok(output)) => Poll::Ready(Ok(output)),
+            Poll::Ready(Err(_)) => Poll::Ready(Err(Cancelled)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}

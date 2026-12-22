@@ -1,0 +1,309 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::Poll;
+use std::thread;
+
+use beasync::sync::channel::{channel, Receiver, SendError, TryRecvError, TrySendError};
+use beasync::sync::{oneshot, Closed, Mutex, Semaphore, TryAcquireError};
+use beasync::{block_on, yield_now, Runtime};
+
+use crate::support::{counter, poll, read, CountsDrop, Wakes};
+
+pub fn run() {
+    oneshots();
+    semaphore_keeps_the_order();
+    semaphore_passes_on_a_dropped_grant();
+    semaphore_closes();
+    semaphore_closes_for_those_with_a_grant();
+    mutex_excludes();
+    mutex_survives_a_dropped_wait();
+    channel_keeps_the_order_and_waits_for_room();
+    channel_ends();
+    channel_refuses_a_send_that_lost_its_receiver();
+    channel_strands_nothing_in_a_race();
+    channel_loses_nothing_to_a_dropped_call();
+    channel_under_load();
+}
+
+fn oneshots() {
+    let (sender, receiver) = oneshot::channel();
+    assert!(sender.send(7).is_ok());
+    assert_eq!(block_on(receiver), Ok(7));
+
+    let (sender, receiver) = oneshot::channel::<u8>();
+    drop(sender);
+    assert_eq!(block_on(receiver), Err(Closed));
+
+    let (sender, receiver) = oneshot::channel();
+    assert!(!sender.is_closed());
+    drop(receiver);
+    assert!(sender.is_closed());
+    assert_eq!(sender.send(7), Err(7));
+
+    // A value that nobody receives is dropped once.
+    let drops = counter();
+    let (sender, receiver) = oneshot::channel();
+    assert!(sender.send(CountsDrop(drops.clone())).is_ok());
+    drop(receiver);
+    assert_eq!(read(&drops), 1);
+
+    // The receiver sleeps on a thread of its own until the send.
+    let (sender, receiver) = oneshot::channel();
+    let waiting = thread::spawn(move || block_on(receiver));
+    assert!(sender.send(9).is_ok());
+    assert_eq!(waiting.join().unwrap(), Ok(9));
+}
+
+fn semaphore_keeps_the_order() {
+    let semaphore = Semaphore::new(1);
+    let (first_wakes, second_wakes) = (Wakes::new(), Wakes::new());
+    let held = semaphore.try_acquire().ok().unwrap();
+    let mut first = Box::pin(semaphore.acquire());
+    let mut second = Box::pin(semaphore.acquire());
+    assert!(poll(&mut first, &first_wakes).is_pending());
+    assert!(poll(&mut second, &second_wakes).is_pending());
+
+    drop(held);
+    assert_eq!((first_wakes.count(), second_wakes.count()), (1, 0));
+    // The permit is promised to the first, so neither the second nor a newcomer gets it.
+    assert!(poll(&mut second, &second_wakes).is_pending());
+    assert_eq!(semaphore.try_acquire().err(), Some(TryAcquireError::NoPermits));
+
+    let Poll::Ready(Ok(permit)) = poll(&mut first, &first_wakes) else { panic!("the first has its turn") };
+    drop(permit);
+    assert_eq!(second_wakes.count(), 1);
+    assert!(poll(&mut second, &second_wakes).is_ready());
+    assert_eq!(semaphore.available_permits(), 1);
+}
+
+fn semaphore_passes_on_a_dropped_grant() {
+    let semaphore = Semaphore::new(0);
+    let (first_wakes, second_wakes) = (Wakes::new(), Wakes::new());
+    let mut first = Box::pin(semaphore.acquire());
+    let mut second = Box::pin(semaphore.acquire());
+    assert!(poll(&mut first, &first_wakes).is_pending());
+    assert!(poll(&mut second, &second_wakes).is_pending());
+    semaphore.add_permits(1);
+    assert_eq!(first_wakes.count(), 1);
+    // The first was woken, and is cancelled before it sees its grant.
+    drop(first);
+    assert_eq!(second_wakes.count(), 1);
+    assert!(matches!(poll(&mut second, &second_wakes), Poll::Ready(Ok(_))));
+
+    // One that is dropped in the line leaves no gap.
+    let taken = semaphore.try_acquire().ok().unwrap();
+    let mut leaver = Box::pin(semaphore.acquire());
+    assert!(poll(&mut leaver, &first_wakes).is_pending());
+    drop(leaver);
+    drop(taken);
+    assert_eq!(semaphore.available_permits(), 1);
+}
+
+fn semaphore_closes() {
+    let semaphore = Semaphore::new(1);
+    let wakes = Wakes::new();
+    let held = semaphore.try_acquire().ok().unwrap();
+    let mut waiting = Box::pin(semaphore.acquire());
+    assert!(poll(&mut waiting, &wakes).is_pending());
+    semaphore.close();
+    assert_eq!(wakes.count(), 1);
+    assert!(matches!(poll(&mut waiting, &wakes), Poll::Ready(Err(Closed))));
+    drop(held);
+    assert!(semaphore.is_closed());
+    assert_eq!(semaphore.try_acquire().err(), Some(TryAcquireError::Closed));
+}
+
+/// The permit comes free between the close and the next poll of the one that waits for it.
+fn semaphore_closes_for_those_with_a_grant() {
+    let semaphore = Semaphore::new(1);
+    let wakes = Wakes::new();
+    let held = semaphore.try_acquire().ok().unwrap();
+    let mut waiting = Box::pin(semaphore.acquire());
+    assert!(poll(&mut waiting, &wakes).is_pending());
+    semaphore.close();
+    drop(held);
+    assert!(matches!(poll(&mut waiting, &wakes), Poll::Ready(Err(Closed))));
+    drop(waiting);
+    assert_eq!(semaphore.available_permits(), 1);
+}
+
+fn mutex_excludes() {
+    let runtime = Runtime::with_workers(4).unwrap();
+    let total = Arc::new(Mutex::new(0u64));
+    let mut tasks = Vec::new();
+    for _ in 0..50 {
+        let total = total.clone();
+        tasks.push(runtime.handle().spawn(async move {
+            for _ in 0..20 {
+                let mut guard = total.lock().await;
+                let seen = *guard;
+                // Others run here, and have to wait.
+                yield_now().await;
+                *guard = seen + 1;
+            }
+        }));
+    }
+    for task in tasks {
+        assert!(block_on(task).is_ok());
+    }
+    assert_eq!(*block_on(total.lock()), 1000);
+}
+
+fn mutex_survives_a_dropped_wait() {
+    let mutex = Mutex::new(String::from("a"));
+    let wakes = Wakes::new();
+    let mut held = mutex.try_lock().unwrap();
+    held.push('b');
+    assert!(mutex.try_lock().is_none());
+    {
+        let mut waiting = Box::pin(mutex.lock());
+        assert!(poll(&mut waiting, &wakes).is_pending());
+        drop(held);
+        assert_eq!(wakes.count(), 1);
+    }
+    assert_eq!(mutex.try_lock().unwrap().as_str(), "ab");
+    assert_eq!(mutex.into_inner(), "ab");
+}
+
+fn channel_keeps_the_order_and_waits_for_room() {
+    let (sender, receiver) = channel(2);
+    let wakes = Wakes::new();
+    assert!(sender.try_send(1).is_ok());
+    assert!(sender.try_send(2).is_ok());
+    assert!(matches!(sender.try_send(3), Err(TrySendError::Full(3))));
+    {
+        let mut waiting = Box::pin(sender.send(3));
+        assert!(poll(&mut waiting, &wakes).is_pending());
+        assert_eq!(receiver.try_recv().ok(), Some(1));
+        assert_eq!(wakes.count(), 1);
+        assert!(poll(&mut waiting, &wakes).is_ready());
+    }
+    assert_eq!(block_on(receiver.recv()), Some(2));
+    assert_eq!(block_on(receiver.recv()), Some(3));
+    assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+}
+
+fn channel_ends() {
+    // What was sent before the last sender went still arrives.
+    let (sender, receiver) = channel(4);
+    let other = sender.clone();
+    assert!(sender.try_send(1).is_ok());
+    drop(sender);
+    assert!(other.try_send(2).is_ok());
+    drop(other);
+    assert_eq!(block_on(receiver.recv()), Some(1));
+    assert_eq!(receiver.try_recv().ok(), Some(2));
+    assert_eq!(block_on(receiver.recv()), None);
+    assert!(matches!(receiver.try_recv(), Err(TryRecvError::Closed)));
+
+    // The last receiver drops what is left, and wakes a sender that waits.
+    let drops = counter();
+    let wakes = Wakes::new();
+    let (sender, receiver) = channel(1);
+    assert!(sender.try_send(CountsDrop(drops.clone())).is_ok());
+    let mut waiting = Box::pin(sender.send(CountsDrop(drops.clone())));
+    assert!(poll(&mut waiting, &wakes).is_pending());
+    drop(receiver);
+    assert_eq!(read(&drops), 1);
+    assert_eq!(wakes.count(), 1);
+    assert!(matches!(poll(&mut waiting, &wakes), Poll::Ready(Err(SendError(_)))));
+    assert_eq!(read(&drops), 2);
+}
+
+/// The send has been promised room when the last receiver goes. It must not report a success.
+fn channel_refuses_a_send_that_lost_its_receiver() {
+    let drops = counter();
+    let wakes = Wakes::new();
+    let (sender, receiver) = channel(1);
+    assert!(sender.try_send(CountsDrop(drops.clone())).is_ok());
+    let mut waiting = Box::pin(sender.send(CountsDrop(drops.clone())));
+    assert!(poll(&mut waiting, &wakes).is_pending());
+    drop(receiver.try_recv().ok().unwrap());
+    drop(receiver);
+    assert!(matches!(poll(&mut waiting, &wakes), Poll::Ready(Err(SendError(_)))));
+    assert_eq!(read(&drops), 2);
+}
+
+/// A send on one thread meets the drop of the last receiver on another. Whoever is first, the value is dropped
+/// once both are through, though the sender lives on.
+fn channel_strands_nothing_in_a_race() {
+    const ROUNDS: usize = 100_000;
+    let drops = counter();
+    let round_begins = Arc::new(AtomicUsize::new(0));
+    let round_ends = Arc::new(AtomicUsize::new(0));
+    let (hand_over, receivers) = channel(1);
+    let (begins, ends) = (round_begins.clone(), round_ends.clone());
+    let dropping = thread::spawn(move || {
+        let mut round = 0;
+        while let Some(receiver) = block_on(receivers.recv()) {
+            round += 1;
+            while begins.load(Ordering::SeqCst) < round {}
+            drop::<Receiver<CountsDrop>>(receiver);
+            ends.store(round, Ordering::SeqCst);
+        }
+    });
+    for round in 1..=ROUNDS {
+        let (sender, receiver) = channel(1);
+        assert!(block_on(hand_over.send(receiver)).is_ok());
+        round_begins.store(round, Ordering::SeqCst);
+        // Another start each time, so that the two meet at every point.
+        for _ in 0..round % 64 {
+            std::hint::spin_loop();
+        }
+        drop(sender.try_send(CountsDrop(drops.clone())));
+        while round_ends.load(Ordering::SeqCst) < round {
+            thread::yield_now();
+        }
+        assert_eq!(read(&drops), round);
+    }
+    drop(hand_over);
+    assert!(dropping.join().is_ok());
+}
+
+fn channel_loses_nothing_to_a_dropped_call() {
+    let (sender, receiver) = channel(1);
+    let wakes = Wakes::new();
+    let mut waiting = Box::pin(receiver.recv());
+    assert!(poll(&mut waiting, &wakes).is_pending());
+    assert!(sender.try_send(5).is_ok());
+    assert_eq!(wakes.count(), 1);
+    // It was promised the value, and is cancelled before it takes it.
+    drop(waiting);
+    assert_eq!(receiver.try_recv().ok(), Some(5));
+}
+
+fn channel_under_load() {
+    const SENDERS: u64 = 8;
+    const VALUES: u64 = 2_000;
+    let runtime = Runtime::with_workers(4).unwrap();
+    let (sender, receiver) = channel(16);
+    for number in 0..SENDERS {
+        let sender = sender.clone();
+        runtime.handle().spawn(async move {
+            for value in 0..VALUES {
+                assert!(sender.send(number * VALUES + value).await.is_ok());
+            }
+        });
+    }
+    drop(sender);
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let receiver = receiver.clone();
+        tasks.push(runtime.handle().spawn(async move {
+            let (mut count, mut sum) = (0u64, 0u64);
+            while let Some(value) = receiver.recv().await {
+                count += 1;
+                sum += value;
+            }
+            (count, sum)
+        }));
+    }
+    let (mut count, mut sum) = (0, 0);
+    for task in tasks {
+        let (its_count, its_sum) = block_on(task).unwrap();
+        count += its_count;
+        sum += its_sum;
+    }
+    let all = SENDERS * VALUES;
+    assert_eq!((count, sum), (all, all * (all - 1) / 2));
+}

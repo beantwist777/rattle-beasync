@@ -1,0 +1,40 @@
+//! UDP sockets.
+
+use std::io;
+use std::net::{self, SocketAddr};
+use std::os::fd::AsRawFd;
+
+use crate::net::when_ready;
+use crate::reactor::{Direction, Registration};
+use crate::runtime::Handle;
+
+/// Sends and receives datagrams. Every method takes `&self`, so tasks can share it through an `Arc`.
+pub struct UdpSocket {
+    /// It comes first, so it leaves the epoll set before the socket closes.
+    registration: Registration,
+    socket: net::UdpSocket,
+}
+
+impl UdpSocket {
+    /// Receives on `address`. Linux picks the port if it is 0, and `local_addr` tells which.
+    pub fn bind(handle: &Handle, address: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = net::UdpSocket::bind(address)?;
+        socket.set_nonblocking(true)?;
+        let registration = Registration::new(&handle.reactor, socket.as_raw_fd() as u32)?;
+        Ok(UdpSocket { registration, socket })
+    }
+
+    /// Sends one datagram, and gives the count of its bytes.
+    pub async fn send_to(&self, bytes: &[u8], address: SocketAddr) -> io::Result<usize> {
+        when_ready(&self.registration, Direction::Write, || self.socket.send_to(bytes, address)).await
+    }
+
+    /// Waits for one datagram, and gives the count of its bytes and its sender. What doesn't fit is lost.
+    pub async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        when_ready(&self.registration, Direction::Read, || self.socket.recv_from(buffer)).await
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+}

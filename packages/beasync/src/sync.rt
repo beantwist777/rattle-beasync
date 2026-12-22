@@ -1,0 +1,11 @@
+//! What tasks share and send. Nothing here needs a runtime: each type works on any executor, and between
+//! tasks and plain threads through `block_on`.
+
+pub mod channel;
+pub mod oneshot;
+
+mod mutex;
+mod semaphore;
+
+pub use mutex::{Mutex, MutexGuard};
+pub use semaphore::{Acquire, Closed, Permit, Semaphore, TryAcquireError};

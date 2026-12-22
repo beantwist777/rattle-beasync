@@ -1,0 +1,73 @@
+//! A lock that a task may hold across an `await`.
+
+use std::ops::{Deref, DerefMut};
+use std::sync;
+
+use crate::sync::{Permit, Semaphore};
+
+/// A value that one task at a time may use, in the order they asked.
+///
+/// For a short section with no `await` in it, `std::sync::Mutex` is faster. The value moves into the
+/// guard and back, so put a large one in a `Box`.
+pub struct Mutex<T> {
+    turn: Semaphore,
+    /// Empty exactly while a guard is out.
+    value: sync::Mutex<Option<T>>,
+}
+
+impl<T> Mutex<T> {
+    pub fn new(value: T) -> Mutex<T> {
+        Mutex { turn: Semaphore::new(1), value: sync::Mutex::new(Some(value)) }
+    }
+
+    pub async fn lock(&self) -> MutexGuard<'_, T> {
+        match self.turn.acquire().await {
+            Ok(permit) => self.guard(permit),
+            Err(_) => unreachable!("nothing closes the semaphore of a mutex"),
+        }
+    }
+
+    /// The guard if nobody holds the lock now.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        let permit = self.turn.try_acquire().ok()?;
+        Some(self.guard(permit))
+    }
+
+    pub fn into_inner(self) -> T {
+        self.value.into_inner().unwrap().unwrap()
+    }
+
+    fn guard<'a>(&'a self, turn: Permit<'a>) -> MutexGuard<'a, T> {
+        let value = self.value.lock().unwrap().take();
+        MutexGuard { value, mutex: self, _turn: turn }
+    }
+}
+
+/// The value of a locked `Mutex`. Dropping it unlocks.
+pub struct MutexGuard<'a, T> {
+    /// Full until the drop.
+    value: Option<T>,
+    mutex: &'a Mutex<T>,
+    /// Dropped after the value went back, so the next holder finds it.
+    _turn: Permit<'a>,
+}
+
+impl<T> Deref for MutexGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.value.as_ref().unwrap()
+    }
+}
+
+impl<T> DerefMut for MutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value.as_mut().unwrap()
+    }
+}
+
+impl<T> Drop for MutexGuard<'_, T> {
+    fn drop(&mut self) {
+        *self.mutex.value.lock().unwrap() = self.value.take();
+    }
+}

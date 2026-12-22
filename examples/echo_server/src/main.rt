@@ -1,0 +1,54 @@
+#![dialect(Rust)]
+
+//! A TCP server that sends back what it gets, on port 7007. It hangs up on a client that is silent for
+//! 30 seconds, and `quit` on a line of its own ends the server.
+
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use beasync::net::{TcpListener, TcpStream};
+use beasync::sync::channel::{channel, Sender};
+use beasync::time::timeout;
+use beasync::{block_on, race, Either, Handle, Runtime};
+
+const PORT: u16 = 7007;
+const PATIENCE_SECONDS: u64 = 30;
+
+async fn echo(handle: Handle, stream: TcpStream, quit: Sender<()>) -> io::Result<()> {
+    let mut buffer = [0u8; 4096];
+    let patience = Duration::from_secs(PATIENCE_SECONDS);
+    while let Ok(count) = timeout(&handle, patience, stream.read(&mut buffer)).await {
+        let received = &buffer[..count?];
+        if received.is_empty() {
+            break;
+        }
+        if received == b"quit\n" {
+            let _ = quit.send(()).await;
+            break;
+        }
+        stream.write_all(received).await?;
+    }
+    Ok(())
+}
+
+async fn accept_all(handle: &Handle, listener: &TcpListener, quit: Sender<()>) -> io::Result<()> {
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        println!("{} came", peer);
+        handle.spawn(echo(handle.clone(), stream, quit.clone()));
+    }
+}
+
+fn main() -> io::Result<()> {
+    let runtime = Runtime::new()?;
+    let handle = runtime.handle();
+    let listener = TcpListener::bind(handle, SocketAddr::from((Ipv4Addr::UNSPECIFIED, PORT)))?;
+    println!("listening on {}", listener.local_addr()?);
+    let (quit, asked_to_quit) = channel(1);
+    match block_on(race(accept_all(handle, &listener, quit), asked_to_quit.recv())) {
+        Either::First(outcome) => outcome,
+        // The drop of the runtime cancels the clients that are left.
+        Either::Second(_) => Ok(()),
+    }
+}

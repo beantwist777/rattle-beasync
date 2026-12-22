@@ -1,0 +1,152 @@
+//! The epoll calls of Linux, with their numbers and byte layouts, and an alarm that ends a wait early.
+
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::linux;
+
+use crate::descriptor::{checked, own};
+
+const EPOLL_CLOEXEC: u32 = 0x8_0000;
+const EPOLL_CTL_ADD: u32 = 1;
+const EPOLL_CTL_DEL: u32 = 2;
+const EPOLL_CTL_MOD: u32 = 3;
+
+const EPOLLIN: u32 = 0x1;
+const EPOLLOUT: u32 = 0x4;
+const EPOLLERR: u32 = 0x8;
+const EPOLLHUP: u32 = 0x10;
+const EPOLLRDHUP: u32 = 0x2000;
+/// After one event the descriptor stays silent until its interest is set again.
+const EPOLLONESHOT: u32 = 0x4000_0000;
+
+/// `EFD_CLOEXEC | EFD_NONBLOCK`
+const ALARM_FLAGS: u32 = 0x8_0800;
+
+/// A `struct epoll_event` on x86-64: the events in 4 bytes, then the token in 8, with no gap.
+const EVENT_SIZE: usize = 12;
+const MAX_EVENTS: usize = 64;
+
+const INTERRUPTED: isize = -4;
+const NO_TIMEOUT: u32 = u32::MAX;
+
+/// The token of the alarm. Every other descriptor has a larger one.
+pub(crate) const ALARM_TOKEN: u64 = 0;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Interest {
+    pub(crate) reads: bool,
+    pub(crate) writes: bool,
+}
+
+/// What a descriptor became ready for. An error or a hang-up counts as both, since a read or a write
+/// is what reports it.
+pub(crate) struct Event {
+    pub(crate) token: u64,
+    pub(crate) reads: bool,
+    pub(crate) writes: bool,
+}
+
+pub(crate) struct Epoll {
+    epoll: OwnedFd,
+    alarm: OwnedFd,
+}
+
+impl Epoll {
+    pub(crate) fn new() -> io::Result<Epoll> {
+        let epoll = Epoll { epoll: own(linux::epoll_create1(EPOLL_CLOEXEC))?, alarm: own(linux::eventfd2(0, ALARM_FLAGS))? };
+        let event = encode(EPOLLIN, ALARM_TOKEN);
+        checked(linux::epoll_ctl_add(epoll.number(), EPOLL_CTL_ADD, number(&epoll.alarm), Some(&event)))?;
+        Ok(epoll)
+    }
+
+    /// Adds a descriptor with no interest yet.
+    pub(crate) fn add(&self, descriptor: u32, token: u64) -> io::Result<()> {
+        let event = encode(EPOLLONESHOT, token);
+        checked(linux::epoll_ctl_add(self.number(), EPOLL_CTL_ADD, descriptor, Some(&event)))?;
+        Ok(())
+    }
+
+    /// Asks for one event. If the descriptor is ready already, that event comes at once.
+    pub(crate) fn arm(&self, descriptor: u32, token: u64, interest: Interest) -> io::Result<()> {
+        let mut events = EPOLLONESHOT;
+        if interest.reads {
+            events |= EPOLLIN | EPOLLRDHUP;
+        }
+        if interest.writes {
+            events |= EPOLLOUT;
+        }
+        let event = encode(events, token);
+        checked(linux::epoll_ctl_mod(self.number(), EPOLL_CTL_MOD, descriptor, Some(&event)))?;
+        Ok(())
+    }
+
+    pub(crate) fn remove(&self, descriptor: u32) {
+        // It can fail only for a descriptor that is not in the set, and then there is nothing to remove.
+        let _ = linux::epoll_ctl_del(self.number(), EPOLL_CTL_DEL, descriptor);
+    }
+
+    /// Ends the wait that runs, or else the next one.
+    pub(crate) fn ring(&self) {
+        // It can fail only if the count is full, and then the alarm rings already.
+        let _ = linux::write(number(&self.alarm), &1u64.to_le_bytes());
+    }
+
+    /// Waits for events, for at most `timeout` milliseconds. The alarm is silenced and not reported.
+    pub(crate) fn wait(&self, timeout: Option<u32>) -> io::Result<Vec<Event>> {
+        let mut buffer = [0u8; EVENT_SIZE * MAX_EVENTS];
+        let answer =
+            linux::epoll_wait(self.number(), &mut buffer, MAX_EVENTS as u32, timeout.unwrap_or(NO_TIMEOUT));
+        if answer == INTERRUPTED {
+            return Ok(Vec::new());
+        }
+        let count = checked(answer)? as usize;
+        let mut events = Vec::with_capacity(count);
+        let mut index = 0;
+        while index < count {
+            let event = decode(&buffer, index * EVENT_SIZE);
+            if event.token == ALARM_TOKEN {
+                let mut rings = [0u8; 8];
+                let _ = linux::read(number(&self.alarm), &mut rings);
+            } else {
+                events.push(event);
+            }
+            index += 1;
+        }
+        Ok(events)
+    }
+
+    fn number(&self) -> u32 {
+        number(&self.epoll)
+    }
+}
+
+fn number(descriptor: &OwnedFd) -> u32 {
+    descriptor.as_raw_fd() as u32
+}
+
+fn encode(events: u32, token: u64) -> [u8; EVENT_SIZE] {
+    let [a, b, c, d] = events.to_le_bytes();
+    let [e, f, g, h, i, j, k, l] = token.to_le_bytes();
+    [a, b, c, d, e, f, g, h, i, j, k, l]
+}
+
+fn decode(buffer: &[u8], start: usize) -> Event {
+    let mut events: u32 = 0;
+    let mut offset = 4;
+    while offset > 0 {
+        offset -= 1;
+        events = events << 8 | buffer[start + offset] as u32;
+    }
+    let mut token: u64 = 0;
+    offset = EVENT_SIZE;
+    while offset > 4 {
+        offset -= 1;
+        token = token << 8 | buffer[start + offset] as u64;
+    }
+    let is_broken = events & (EPOLLERR | EPOLLHUP) != 0;
+    Event {
+        token,
+        reads: is_broken || events & (EPOLLIN | EPOLLRDHUP) != 0,
+        writes: is_broken || events & EPOLLOUT != 0,
+    }
+}

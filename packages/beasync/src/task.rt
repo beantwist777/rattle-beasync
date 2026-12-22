@@ -1,0 +1,113 @@
+//! One spawned future and the phase it is in.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Wake, Waker};
+
+use crate::pool::Pool;
+
+pub(crate) type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// Waits for a wake, in no queue.
+const IDLE: u32 = 0;
+/// In the queue of its pool, exactly once.
+const QUEUED: u32 = 1;
+/// Polled by one worker.
+const RUNNING: u32 = 2;
+/// Polled by one worker, and woken since that poll began, so it is queued again after it.
+const WOKEN: u32 = 3;
+/// Its future is gone.
+const FINISHED: u32 = 4;
+
+pub(crate) struct Task {
+    id: u64,
+    pool: Arc<Pool>,
+    phase: AtomicU32,
+    is_cancelled: AtomicBool,
+    future: Mutex<Option<BoxFuture>>,
+}
+
+impl Task {
+    pub(crate) fn new(id: u64, pool: Arc<Pool>, future: BoxFuture) -> Task {
+        Task {
+            id,
+            pool,
+            phase: AtomicU32::new(IDLE),
+            is_cancelled: AtomicBool::new(false),
+            future: Mutex::new(Some(future)),
+        }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Queues the task unless it is queued already or finished. A wake during a poll counts for the next one.
+    pub(crate) fn schedule(self: &Arc<Self>) {
+        loop {
+            let phase = self.phase.load(Ordering::SeqCst);
+            let next = match phase {
+                IDLE => QUEUED,
+                RUNNING => WOKEN,
+                _ => return,
+            };
+            if self.phase.compare_exchange(phase, next, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                if next == QUEUED {
+                    self.pool.push(self.clone());
+                }
+                return;
+            }
+        }
+    }
+
+    /// Asks a worker to drop the future in place of its next poll. The flag is set before the wake, so
+    /// the poll that the wake leads to sees it.
+    pub(crate) fn cancel(self: &Arc<Self>) {
+        self.is_cancelled.store(true, Ordering::SeqCst);
+        self.schedule();
+    }
+
+    /// Polls the future once. Only the worker that took the task from the queue calls it.
+    pub(crate) fn run(self: &Arc<Self>) {
+        self.phase.store(RUNNING, Ordering::SeqCst);
+        if self.is_cancelled.load(Ordering::SeqCst) || self.poll_is_ready() {
+            self.finish();
+            return;
+        }
+        let paused = self.phase.compare_exchange(RUNNING, IDLE, Ordering::SeqCst, Ordering::SeqCst);
+        if paused.is_err() {
+            self.phase.store(QUEUED, Ordering::SeqCst);
+            self.pool.push(self.clone());
+        }
+    }
+
+    fn poll_is_ready(self: &Arc<Self>) -> bool {
+        let waker = Waker::from(self.clone());
+        let mut context = Context::from_waker(&waker);
+        let mut slot = self.future.lock().unwrap();
+        match slot.as_mut() {
+            Some(future) => future.as_mut().poll(&mut context).is_ready(),
+            None => true,
+        }
+    }
+
+    /// Drops the future, with no lock held, since its destructors may wake or cancel any task.
+    pub(crate) fn finish(&self) {
+        let future = self.future.lock().unwrap().take();
+        drop(future);
+        self.phase.store(FINISHED, Ordering::SeqCst);
+        self.pool.forget(self.id);
+    }
+}
+
+impl Wake for Task {
+    fn wake(self: Arc<Self>) {
+        self.schedule();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.schedule();
+    }
+}
