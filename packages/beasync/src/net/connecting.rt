@@ -36,26 +36,30 @@ pub(super) fn start(address: SocketAddr) -> io::Result<TcpStream> {
     Ok(TcpStream::from(socket))
 }
 
-fn encode_v4(address: SocketAddrV4) -> [u8; V4_SIZE] {
-    let mut bytes = [0u8; V4_SIZE];
-    put(&mut bytes, 0, &AF_INET.to_le_bytes());
-    put(&mut bytes, 2, &address.port().to_be_bytes());
-    put(&mut bytes, 4, &address.ip().octets());
-    bytes
+/// A `struct sockaddr_in`.
+#[total]
+fn encode_v4(address: SocketAddrV4) -> [u8; V4_SIZE]
+    ensures { specs.IsSocketV4 address result }
+{
+    let [family, high_family] = AF_INET.to_le_bytes();
+    let [high_port, port] = address.port().to_be_bytes();
+    let [a, b, c, d] = address.ip().octets();
+    [family, high_family, high_port, port, a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
-fn encode_v6(address: SocketAddrV6) -> [u8; V6_SIZE] {
-    let mut bytes = [0u8; V6_SIZE];
-    put(&mut bytes, 0, &AF_INET6.to_le_bytes());
-    put(&mut bytes, 2, &address.port().to_be_bytes());
-    put(&mut bytes, 4, &address.flowinfo().to_le_bytes());
-    put(&mut bytes, 8, &address.ip().octets());
-    put(&mut bytes, 24, &address.scope_id().to_le_bytes());
-    bytes
-}
-
-fn put(bytes: &mut [u8], start: usize, field: &[u8]) {
-    for (offset, byte) in field.iter().enumerate() {
-        bytes[start + offset] = *byte;
-    }
+/// A `struct sockaddr_in6`.
+#[total]
+fn encode_v6(address: SocketAddrV6) -> [u8; V6_SIZE]
+    ensures { specs.IsSocketV6 address result }
+{
+    let [family, high_family] = AF_INET6.to_le_bytes();
+    let [high_port, port] = address.port().to_be_bytes();
+    let [flow_a, flow_b, flow_c, flow_d] = address.flowinfo().to_le_bytes();
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = address.ip().octets();
+    let [scope_a, scope_b, scope_c, scope_d] = address.scope_id().to_le_bytes();
+    [
+        family, high_family, high_port, port, flow_a, flow_b, flow_c, flow_d,
+        a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p,
+        scope_a, scope_b, scope_c, scope_d,
+    ]
 }

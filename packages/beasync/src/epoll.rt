@@ -16,6 +16,10 @@ const EPOLLOUT: u32 = 0x4;
 const EPOLLERR: u32 = 0x8;
 const EPOLLHUP: u32 = 0x10;
 const EPOLLRDHUP: u32 = 0x2000;
+/// What lets a reader go on, or tells it of a fault.
+const READABLE: u32 = EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP;
+/// What lets a writer go on, or tells it of a fault.
+const WRITABLE: u32 = EPOLLOUT | EPOLLERR | EPOLLHUP;
 /// After one event the descriptor stays silent until its interest is set again.
 const EPOLLONESHOT: u32 = 0x4000_0000;
 
@@ -68,14 +72,7 @@ impl Epoll {
 
     /// Asks for one event. If the descriptor is ready already, that event comes at once.
     pub(crate) fn arm(&self, descriptor: u32, token: u64, interest: Interest) -> io::Result<()> {
-        let mut events = EPOLLONESHOT;
-        if interest.reads {
-            events |= EPOLLIN | EPOLLRDHUP;
-        }
-        if interest.writes {
-            events |= EPOLLOUT;
-        }
-        let event = encode(events, token);
+        let event = encode(asked_events(interest), token);
         checked(linux::epoll_ctl_mod(self.number(), EPOLL_CTL_MOD, descriptor, Some(&event)))?;
         Ok(())
     }
@@ -101,16 +98,14 @@ impl Epoll {
         }
         let count = checked(answer)? as usize;
         let mut events = Vec::with_capacity(count);
-        let mut index = 0;
-        while index < count {
-            let event = decode(&buffer, index * EVENT_SIZE);
+        for bytes in buffer.as_chunks::<EVENT_SIZE>().0.iter().take(count) {
+            let event = decode(bytes);
             if event.token == ALARM_TOKEN {
                 let mut rings = [0u8; 8];
                 let _ = linux::read(number(&self.alarm), &mut rings);
             } else {
                 events.push(event);
             }
-            index += 1;
         }
         Ok(events)
     }
@@ -124,29 +119,38 @@ fn number(descriptor: &OwnedFd) -> u32 {
     descriptor.as_raw_fd() as u32
 }
 
-fn encode(events: u32, token: u64) -> [u8; EVENT_SIZE] {
+/// The events that wake whoever `interest` names, once.
+#[total]
+fn asked_events(interest: Interest) -> u32
+    ensures { result ≡ specs.asked_events interest.reads interest.writes }
+{
+    let for_reader = if interest.reads { EPOLLIN | EPOLLRDHUP } else { 0 };
+    let for_writer = if interest.writes { EPOLLOUT } else { 0 };
+    EPOLLONESHOT + for_reader + for_writer
+}
+
+/// The bytes of a `struct epoll_event`.
+#[total]
+fn encode(events: u32, token: u64) -> [u8; EVENT_SIZE]
+    ensures { result ≡ specs.event_bytes events token }
+{
     let [a, b, c, d] = events.to_le_bytes();
     let [e, f, g, h, i, j, k, l] = token.to_le_bytes();
     [a, b, c, d, e, f, g, h, i, j, k, l]
 }
 
-fn decode(buffer: &[u8], start: usize) -> Event {
-    let mut events: u32 = 0;
-    let mut offset = 4;
-    while offset > 0 {
-        offset -= 1;
-        events = events << 8 | buffer[start + offset] as u32;
+/// What the bytes of a `struct epoll_event` say. It undoes `encode`.
+#[total]
+fn decode(bytes: &[u8; EVENT_SIZE]) -> Event
+    ensures {
+        (events token : ℕ) → events < 2 ^ 32 → token < 2 ^ 64 → bytes.now ≡ specs.event_bytes events token
+        → (result.token ≡ token)
+          × (result.reads ≡ specs.lets_read events)
+          × (result.writes ≡ specs.lets_write events)
     }
-    let mut token: u64 = 0;
-    offset = EVENT_SIZE;
-    while offset > 4 {
-        offset -= 1;
-        token = token << 8 | buffer[start + offset] as u64;
-    }
-    let is_broken = events & (EPOLLERR | EPOLLHUP) != 0;
-    Event {
-        token,
-        reads: is_broken || events & (EPOLLIN | EPOLLRDHUP) != 0,
-        writes: is_broken || events & EPOLLOUT != 0,
-    }
+{
+    let [a, b, c, d, e, f, g, h, i, j, k, l] = *bytes;
+    let events = u32::from_le_bytes([a, b, c, d]);
+    let token = u64::from_le_bytes([e, f, g, h, i, j, k, l]);
+    Event { token, reads: events & READABLE != 0, writes: events & WRITABLE != 0 }
 }

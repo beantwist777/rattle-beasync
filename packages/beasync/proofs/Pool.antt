@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Pool ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beasync.crate.needs use pool-impl-State-T-admit-returns-goal
+from Rattle.core.specs.Lemmas.Traits.Cmp use nat_total
+from Rattle.std.contracts use
+    collections-btree_map-BTreeMap-kept_invariants-Hidden, collections-btree_map-BTreeMap-read-Hidden,
+    collections-vec_deque-VecDeque-read-Hidden
+from Rattle.std.specs.Collections.BTree use entries
+from Rattle.std.specs.Lemmas.Ordered use lookup-inserted
+
+pub pool-impl-State-T-admit-returns {𝓁} :
+    ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_map-BTreeMap-kept_invariants :
+        collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    → pool-impl-State-T-admit-returns-goal {𝓁}
+pool-impl-State-T-admit-returns generics known =
+    let alters = known.insert.ensures.value.1 in
+    let finds =
+      lookup-inserted nat_total known.args.id known.args.task known.args.id (entries known.args.self.old.live)
+        (alters.0).0.ascends in
+    grind_qf only (known.if-is_closed.is, known.end-self, alters.1, finds)

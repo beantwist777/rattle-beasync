@@ -31,7 +31,9 @@ impl Runtime {
     }
 
     /// At most `workers` tasks run at once. With 0 it is an error of the kind `InvalidInput`.
-    pub fn with_workers(workers: usize) -> io::Result<Runtime> {
+    pub fn with_workers(workers: usize) -> io::Result<Runtime>
+        ensures { workers ≡ 0 → (error : _) × (result ≡ Err error) }
+    {
         if workers == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a runtime needs at least one worker"));
         }
@@ -54,6 +56,7 @@ impl Runtime {
         Ok(Runtime { handle: Handle { tasks, blocking, reactor } })
     }
 
+    #[total]
     pub fn handle(&self) -> &Handle {
         &self.handle
     }

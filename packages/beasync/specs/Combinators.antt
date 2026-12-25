@@ -1,0 +1,93 @@
+mod Combinators where
+
+from Rattle.beasync.types use
+    combinators-Either, combinators-Join, combinators-JoinAll, combinators-Race, combinators-Slot
+from Rattle.core.contracts use future-Future-Members
+from RattleGenerated.Prelude use
+    Bool, Lift, List, None, Option, Poll, Some, [], false, true, ⊤, ◌&&◌, ◌≡◌, ◌∷◌
+
+mod _ {𝓁} {F T : Type 0} (its : future-Future-Members {𝓁, 𝓁} F T) where
+  -- Nobody has polled it yet.
+  abbrev pub IsFresh : F → Type 𝓁
+  IsFresh future = its.reaches future future Poll.Pending
+
+  abbrev pub Gives : (future : F) (output : T) → Type 𝓁
+  Gives future output = (last : F) × its.reaches future last (Poll.Ready output)
+
+  -- The future is still pending, or its output is there.
+  abbrev pub Keeps : (start now : F) → Option T → Type 𝓁
+  Keeps start now None = its.reaches start now Poll.Pending
+  Keeps start now (Some output) = its.reaches start now (Poll.Ready output)
+
+abbrev pub HasNone : {A B S T : Type 0} → combinators-Join A B S T → Type 0
+HasNone join = (join.first_output ≡ None) × (join.second_output ≡ None)
+
+mod _ {𝓁} {A B S T : Type 0} (one : future-Future-Members {𝓁, 𝓁} A S) (other : future-Future-Members {𝓁, 𝓁} B T) where
+  -- The output is that of the future it names.
+  abbrev pub Wins : A → B → combinators-Either S T → Type 𝓁
+  Wins first _ (combinators-Either.First output) = Gives one first output
+  Wins _ second (combinators-Either.Second output) = Gives other second output
+
+  abbrev pub RaceReaches : (start now : combinators-Race A B) → Poll (combinators-Either S T) → Type 𝓁
+  RaceReaches start now Poll.Pending =
+      one.reaches start.first now.first Poll.Pending × other.reaches start.second now.second Poll.Pending
+  RaceReaches start now (Poll.Ready (combinators-Either.First output)) =
+      one.reaches start.first now.first (Poll.Ready output)
+  RaceReaches start now (Poll.Ready (combinators-Either.Second output)) =
+      other.reaches start.second now.second (Poll.Ready output)
+
+  abbrev pub JoinReaches : (start now : combinators-Join A B S T) → Poll (S × T) → Type 𝓁
+  JoinReaches start now Poll.Pending =
+      HasNone start
+      → Keeps one start.first now.first now.first_output × Keeps other start.second now.second now.second_output
+  JoinReaches start now (Poll.Ready outputs) =
+      HasNone start → Gives one start.first outputs.0 × Gives other start.second outputs.1
+
+-- ---- A list of futures
+
+abbrev pub is_ready : {F T : Type 0} → combinators-Slot F T → Bool
+is_ready (combinators-Slot.Pending _) = false
+is_ready (combinators-Slot.Ready _) = true
+
+abbrev pub all_ready : {F T : Type 0} → List (combinators-Slot F T) → Bool
+all_ready [] = true
+all_ready (slot ∷ slots) = is_ready slot && all_ready slots
+
+abbrev pub ready_outputs : {F T : Type 0} → List (combinators-Slot F T) → List T
+ready_outputs [] = []
+ready_outputs (combinators-Slot.Pending _ ∷ rest) = ready_outputs rest
+ready_outputs (combinators-Slot.Ready output ∷ rest) = output ∷ ready_outputs rest
+
+abbrev pub AllPending : {F T : Type 0} → List F → List (combinators-Slot F T) → Type 0
+AllPending [] [] = ⊤
+AllPending [] (_ ∷ _) = ⊥
+AllPending (_ ∷ _) [] = ⊥
+AllPending (future ∷ futures) (slot ∷ slots) = (slot ≡ combinators-Slot.Pending future) × AllPending futures slots
+
+mod _ {𝓁} {F T : Type 0} (its : future-Future-Members {𝓁, 𝓁} F T) where
+  abbrev pub Holds : (start : F) → combinators-Slot F T → Type 𝓁
+  Holds start (combinators-Slot.Pending future) = its.reaches start future Poll.Pending
+  Holds start (combinators-Slot.Ready output) = Gives its start output
+
+  abbrev pub AllHold : (starts : List F) → List (combinators-Slot F T) → Type 𝓁
+  AllHold [] [] = Unit {𝓁}
+  AllHold [] (_ ∷ _) = Lift {0, 𝓁} ⊥
+  AllHold (_ ∷ _) [] = Lift {0, 𝓁} ⊥
+  AllHold (start ∷ starts) (slot ∷ slots) = Holds start slot × AllHold starts slots
+
+  abbrev pub AllFresh : List F → Type 𝓁
+  AllFresh [] = Unit {𝓁}
+  AllFresh (future ∷ futures) = IsFresh its future × AllFresh futures
+
+  -- There is one output for each future, in their order.
+  abbrev pub AllGive : List F → List T → Type 𝓁
+  AllGive [] [] = Unit {𝓁}
+  AllGive [] (_ ∷ _) = Lift {0, 𝓁} ⊥
+  AllGive (_ ∷ _) [] = Lift {0, 𝓁} ⊥
+  AllGive (future ∷ futures) (output ∷ outputs) = Gives its future output × AllGive futures outputs
+
+  abbrev pub JoinAllReaches : (start now : combinators-JoinAll F T) → Poll (List T) → Type 𝓁
+  JoinAllReaches start now Poll.Pending =
+      (futures : List F) → AllPending futures start.slots → AllFresh futures → AllHold futures now.slots
+  JoinAllReaches start now (Poll.Ready outputs) =
+      (futures : List F) → AllPending futures start.slots → AllFresh futures → AllGive futures outputs

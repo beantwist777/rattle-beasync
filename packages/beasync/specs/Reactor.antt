@@ -1,0 +1,64 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Reactor ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beasync.specs.Waiting use Waker
+from Rattle.beasync.types use reactor-Direction, reactor-Source
+from Rattle.core.specs.Traits.Cmp use Equal, Ordering, and_then, nat_cmp
+from Rattle.std.specs.Collections.BTree use BTreeMap, Each, entries, values
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], min, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from RattleOwnership.References use MutValue
+
+-- ---- Timers
+
+-- The whole milliseconds from `now` to `deadline`, rounded up, and at most what Linux takes.
+abbrev pub wait_millis : (now deadline : ℕ) → ℕ
+wait_millis now deadline = min ((deadline - now + 999999) / 1000000) 2147483647
+
+-- A deadline, the id of the timer, and whom to wake.
+abbrev pub Timer : Type 0
+Timer = (ℕ × ℕ) × Waker
+
+abbrev pub deadline : Timer → ℕ
+deadline timer = timer.0.0
+
+abbrev pub timer_cmp : (one other : ℕ × ℕ) → Ordering
+timer_cmp one other = and_then (nat_cmp one.0 other.0) (and_then (nat_cmp one.1 other.1) Equal)
+
+abbrev pub IsFirst : ℕ × ℕ → List Timer → Type 0
+IsFirst _ [] = ⊥
+IsFirst key (first ∷ _) = first.0 ≡ key
+
+-- How long to wait for the next timer. With none there is no end to the wait.
+abbrev pub Waits : (now : ℕ) → List Timer → Option ℕ → Type 0
+Waits _ [] wait = wait ≡ None
+Waits now (next ∷ _) wait = wait ≡ Some (wait_millis now (deadline next))
+
+-- Every timer that is due comes out, in the order of the deadlines, and no other.
+abbrev pub TakesDue : (now : ℕ) (before after : List Timer) (woken : List Waker) (wait : Option ℕ) → Type 0
+TakesDue now before after woken wait =
+    (due : List Timer)
+    × (before ≡ due ++ after)
+    × (woken ≡ values due)
+    × Each (λ timer. deadline timer ≤ now) due
+    × Each (λ timer. now < deadline timer) after
+    × Waits now after wait
+
+-- ---- Sockets
+
+-- A borrow of the futures that wait in one direction. The other direction and the descriptor stay.
+abbrev pub LendsWaiters : reactor-Direction → (before after : reactor-Source) → MutValue (BTreeMap ℕ Waker) → Type 0
+LendsWaiters reactor-Direction.Read before after lent =
+    (lent.old ≡ before.readers) × (after.readers ≡ lent.new) × (after.writers ≡ before.writers)
+    × (after.descriptor ≡ before.descriptor)
+LendsWaiters reactor-Direction.Write before after lent =
+    (lent.old ≡ before.writers) × (after.writers ≡ lent.new) × (after.readers ≡ before.readers)
+    × (after.descriptor ≡ before.descriptor)
+
+abbrev pub TakesWaiters : reactor-Direction → (before after : reactor-Source) → (kept woken : List Waker) → Type 0
+TakesWaiters reactor-Direction.Read before after kept woken =
+    (woken ≡ kept ++ values (entries before.readers)) × (entries after.readers ≡ []) × (after.writers ≡ before.writers)
+    × (after.descriptor ≡ before.descriptor)
+TakesWaiters reactor-Direction.Write before after kept woken =
+    (woken ≡ kept ++ values (entries before.writers)) × (entries after.writers ≡ []) × (after.readers ≡ before.readers)
+    × (after.descriptor ≡ before.descriptor)

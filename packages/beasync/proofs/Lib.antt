@@ -1,4 +1,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Futures
+pub mod JoinAll
+pub mod Lists
+pub mod Pool
+pub mod Reactor
+pub mod Semaphore
+pub mod Time
+pub mod Waiting
+
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

@@ -1,0 +1,88 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beasync.crate.given use
+    combinators-impl-Future-for-JoinAll-F-T-poll-given, combinators-pending_slots-given,
+    combinators-ready_outputs-given, park-block_on-given,
+    reactor-impl-State-take_due-given, reactor-take_wakers-given,
+    sync-semaphore-impl-State-add-given, wait_queue-impl-WaitQueue-place_of-given,
+    wait_queue-impl-WaitQueue-wakers-given
+from Rattle.beasync.specs.Combinators use AllHold, AllPending, all_ready, ready_outputs
+from Rattle.beasync.specs.Reactor use Timer, deadline
+from Rattle.beasync.specs.Waiting use KeepsTurns, grants, ids
+from Rattle.std.specs.Collections.BTree use Each, entries, values
+from RattleGenerated.Prelude use List, Poll, Some, length, true, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use drop, get_elem?, take
+
+abbrev pub combinators-pending_slots {𝓁} : (generics : _) → combinators-pending_slots-given {𝓁, _} generics
+combinators-pending_slots generics = record {
+  loop-future = λ now.
+    (done : List generics.F.Value)
+    × (now.args.futures ≡ done ++ now.future-iterator)
+    × AllPending done now.slots;
+}
+
+abbrev pub combinators-ready_outputs {𝓁} : (generics : _) → combinators-ready_outputs-given {𝓁, _} generics
+combinators-ready_outputs generics = record {
+  loop-slot = λ now. ready_outputs now.args.slots ≡ now.outputs ++ ready_outputs now.slot-iterator;
+}
+
+abbrev pub combinators-impl-Future-for-JoinAll-F-T-poll {𝓁} : (generics : _) → combinators-impl-Future-for-JoinAll-F-T-poll-given {𝓁, _} generics
+combinators-impl-Future-for-JoinAll-F-T-poll generics = record {
+  loop-self = λ now.
+    (now.index ≤ length now.self.old.slots)
+    × ((starts : List generics.F.Value)
+      → AllHold generics.F-Future starts now.args.self.old.slots
+      → AllHold generics.F-Future starts now.self.old.slots)
+    × (now.is_done ≡ true → all_ready (take now.index now.self.old.slots) ≡ true);
+}
+
+-- What the future has come to, if it was fresh.
+abbrev pub park-block_on {𝓁} : (generics : _) → park-block_on-given {𝓁, _} generics
+park-block_on generics = record {
+  loop-future = λ now.
+    generics.F-Future.reaches now.args.future now.args.future Poll.Pending
+    → generics.F-Future.reaches now.args.future now.future.old Poll.Pending;
+}
+
+abbrev pub reactor-impl-State-take_due {𝓁} : reactor-impl-State-take_due-given {𝓁, _}
+reactor-impl-State-take_due = record {
+  loop-self = λ now.
+    (due : List Timer)
+    × (entries now.args.self.old.timers ≡ due ++ entries now.self.old.timers)
+    × (now.due ≡ values due)
+    × Each (λ timer. deadline timer ≤ now.now) due;
+}
+
+abbrev pub reactor-take_wakers {𝓁} : reactor-take_wakers-given {𝓁, _}
+reactor-take_wakers = record {
+  loop-waiters = λ now.
+    now.woken.old ++ values (entries now.waiters.old)
+    ≡ now.args.woken.old ++ values (entries now.args.waiters.old);
+}
+
+abbrev pub sync-semaphore-impl-State-add {𝓁} : sync-semaphore-impl-State-add-given {𝓁, _}
+sync-semaphore-impl-State-add = record {
+  loop-left = λ now.
+    let start = now.args.self.old.waiters in
+    let queue = now.self.old.waiters in
+    (now.left ≤ now.count)
+    × (grants queue.granted + now.left ≡ grants start.granted + now.count)
+    × (queue.waiting ≡ drop (now.count - now.left) start.waiting)
+    × (length now.woken + length queue.waiting ≡ length start.waiting)
+    × KeepsTurns start queue;
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub wait_queue-impl-WaitQueue-place_of {𝓁} : wait_queue-impl-WaitQueue-place_of-given {𝓁, _}
+wait_queue-impl-WaitQueue-place_of = record {
+  loop-self = λ now.
+      (now.place ≤ length now.self.now.waiting)
+      × ((place : ℕ) → place < now.place → get_elem? (ids now.self.now.waiting) place ≡ Some now.id → ⊥);
+  loop-self-measure = λ now. length now.self.waiting - now.place;
+}
+
+abbrev pub wait_queue-impl-WaitQueue-wakers {𝓁} : wait_queue-impl-WaitQueue-wakers-given {𝓁, _}
+wait_queue-impl-WaitQueue-wakers = record {
+  loop-self = λ now. length now.wakers ≤ length now.self.now.waiting;
+}

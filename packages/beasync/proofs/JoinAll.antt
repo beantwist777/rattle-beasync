@@ -1,0 +1,195 @@
+from RattleGenerated.Prelude use ThisTarget
+mod JoinAll ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.beasync.crate.needs use
+    combinators-impl-Future-for-JoinAll-F-T-poll-loop-self-preserved-goal,
+    combinators-impl-Future-for-JoinAll-F-T-poll-returns-goal, combinators-join_all-returns-goal,
+    combinators-pending_slots-loop-future-preserved-goal, combinators-pending_slots-returns-goal,
+    combinators-ready_outputs-loop-slot-preserved-goal, combinators-ready_outputs-returns-goal
+from Rattle.beasync.specs.Combinators use
+    AllFresh, AllGive, AllHold, AllPending, Holds, JoinAllReaches, all_ready, is_ready, ready_outputs
+from Rattle.beasync.types use combinators-JoinAll, combinators-Slot
+from Rattle.core.contracts use future-Future-Members
+from RattleGenerated.Prelude use
+    List, Poll, Some, [], inl, inr, length, true, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from native.List use get_elem?, set, take
+from std.List use append-nil, append_assoc
+from std.Path use refl, subst, sym, ◌∙◌
+
+mod _ {F T : Type 0} where
+  pending-joins : (futures : List F) (slots : List (combinators-Slot F T)) (future : F)
+      → AllPending futures slots
+      → AllPending (futures ++ future ∷ []) (slots ++ combinators-Slot.Pending future ∷ [])
+  pending-joins [] [] _ _ = (refl, tt)
+  pending-joins [] (_ ∷ _) _ none = absurd none
+  pending-joins (_ ∷ _) [] _ none = absurd none
+  pending-joins (_ ∷ futures) (_ ∷ slots) future all = (all.0, pending-joins futures slots future all.1)
+
+  ready-to : (slots : List (combinators-Slot F T)) (index : ℕ) (old new : combinators-Slot F T)
+      → get_elem? slots index ≡ Some old
+      → is_ready new ≡ true
+      → all_ready (take index slots) ≡ true
+      → all_ready (take (suc index) (set slots index new)) ≡ true
+  ready-to [] _ _ _ there _ _ = absurd (grind_qf only there)
+  ready-to (_ ∷ _) zero _ _ _ is _ = grind_qf only is
+  ready-to (combinators-Slot.Pending _ ∷ _) (suc _) _ _ _ _ before = absurd (grind_qf only before)
+  ready-to (combinators-Slot.Ready _ ∷ slots) (suc index) old new there is before =
+      ready-to slots index old new there is before
+
+  ready-whole : (slots : List (combinators-Slot F T)) (index : ℕ)
+      → length slots ≤ index
+      → all_ready (take index slots) ≡ true
+      → all_ready slots ≡ true
+  ready-whole [] _ _ _ = refl
+  ready-whole (_ ∷ _) zero within _ = absurd (omega only within)
+  ready-whole (combinators-Slot.Pending _ ∷ _) (suc _) _ before = absurd (grind_qf only before)
+  ready-whole (combinators-Slot.Ready _ ∷ slots) (suc index) within before =
+      ready-whole slots index (omega only within) before
+
+  -- Slots that no list of futures begins as.
+  abbrev ended : List T → List (combinators-Slot F T)
+  ended [] = []
+  ended (output ∷ _) = combinators-Slot.Ready output ∷ []
+
+mod _ {𝓁} {F T : Type 0} (its : future-Future-Members {𝓁, 𝓁} F T) where
+  fresh-hold : (futures : List F) (slots : List (combinators-Slot F T))
+      → AllPending futures slots
+      → AllFresh its futures
+      → AllHold its futures slots
+  fresh-hold [] [] _ fresh = fresh
+  fresh-hold [] (_ ∷ _) none _ = absurd none
+  fresh-hold (_ ∷ _) [] none _ = absurd none
+  fresh-hold (future ∷ futures) (_ ∷ slots) pending fresh =
+      (subst (Holds its future) (sym pending.0) fresh.0, fresh-hold futures slots pending.1 fresh.1)
+
+  hold-after : (starts : List F) (slots : List (combinators-Slot F T)) (index : ℕ)
+      (old new : combinators-Slot F T)
+      → get_elem? slots index ≡ Some old
+      → ((start : F) → Holds its start old → Holds its start new)
+      → AllHold its starts slots
+      → AllHold its starts (set slots index new)
+  hold-after _ [] _ _ _ there _ _ = absurd (grind_qf only there)
+  hold-after [] (_ ∷ _) _ _ _ _ _ none = absurd none.lower
+  hold-after (start ∷ _) (slot ∷ _) zero old _ there keeps hold =
+      let is : slot ≡ old = grind_qf only there in
+      (keeps start (subst (Holds its start) is hold.0), hold.1)
+  hold-after (_ ∷ starts) (_ ∷ slots) (suc index) old new there keeps hold =
+      (hold.0, hold-after starts slots index old new there keeps hold.1)
+
+  give : (starts : List F) (slots : List (combinators-Slot F T))
+      → AllHold its starts slots
+      → all_ready slots ≡ true
+      → AllGive its starts (ready_outputs slots)
+  give [] [] hold _ = hold
+  give [] (_ ∷ _) none _ = absurd none.lower
+  give (_ ∷ _) [] none _ = absurd none.lower
+  give (_ ∷ _) (combinators-Slot.Pending _ ∷ _) _ ready = absurd (grind_qf only ready)
+  give (_ ∷ starts) (combinators-Slot.Ready _ ∷ slots) hold ready = (hold.0, give starts slots hold.1 ready)
+
+  none-begins : (outputs : List T) (futures : List F)
+      → AllPending futures (ended outputs)
+      → AllFresh its futures
+      → AllGive its futures outputs
+  none-begins [] [] _ fresh = fresh
+  none-begins [] (_ ∷ _) none _ = absurd none
+  none-begins (_ ∷ _) [] none _ = absurd none
+  none-begins (_ ∷ _) (_ ∷ _) none _ = absurd (grind_qf only none.0)
+
+pub combinators-pending_slots-loop-future-preserved {𝓁} : combinators-pending_slots-loop-future-preserved-goal {𝓁}
+combinators-pending_slots-loop-future-preserved generics known =
+    let now = known.loop-future.invariant in
+    let future = known.in-Some.field-0 in
+    let step : known.loop-future.future-iterator ≡ future ∷ known.borrow-next.new = grind_qf in
+    let slots : known.borrow-push.new ≡ known.loop-future.slots ++ combinators-Slot.Pending future ∷ [] = grind_qf in
+    let split : known.args.futures ≡ (now.0 ++ future ∷ []) ++ known.borrow-next.new =
+      now.1 ∙ rw step (sym (append_assoc now.0 (future ∷ []) known.borrow-next.new)) in
+    (now.0 ++ future ∷ [], split,
+      subst (AllPending (now.0 ++ future ∷ [])) (sym slots) (pending-joins now.0 _ future now.2))
+
+pub combinators-pending_slots-returns {𝓁} : combinators-pending_slots-returns-goal {𝓁}
+combinators-pending_slots-returns generics known =
+    let now = known.loop-future.invariant in
+    let ends : known.loop-future.future-iterator ≡ [] = grind_qf in
+    let all : known.args.futures ≡ now.0 = now.1 ∙ rw ends (append-nil now.0) in
+    subst (λ futures. AllPending futures known.loop-future.slots) (sym all) now.2
+
+pub combinators-ready_outputs-loop-slot-preserved {𝓁} : combinators-ready_outputs-loop-slot-preserved-goal {𝓁}
+combinators-ready_outputs-loop-slot-preserved generics known =
+    let now = known.loop-slot.invariant in
+    let step : known.loop-slot.slot-iterator ≡ known.in-Some.field-0 ∷ known.borrow-next.new = grind_qf in
+    elim known.after-match-slot.branch [
+      | inl way ↦
+          let output = way.in-Ready.field-0 in
+          let outputs : known.after-match-slot.outputs ≡ known.loop-slot.outputs ++ output ∷ [] = grind_qf in
+          rw outputs
+            ((rw (step, way.in-Ready.is) at now)
+              ∙ sym (append_assoc known.loop-slot.outputs (output ∷ []) (ready_outputs known.borrow-next.new)))
+      | inr way ↦ rw way.outputs-is (rw (step, way.in-Pending.is) at now)
+    ]
+
+pub combinators-ready_outputs-returns {𝓁} : combinators-ready_outputs-returns-goal {𝓁}
+combinators-ready_outputs-returns generics known =
+    let ends : known.loop-slot.slot-iterator ≡ [] = grind_qf in
+    let now = rw ends at known.loop-slot.invariant in
+    sym (now ∙ append-nil known.loop-slot.outputs)
+
+pub combinators-impl-Future-for-JoinAll-F-T-poll-loop-self-preserved {𝓁} : combinators-impl-Future-for-JoinAll-F-T-poll-loop-self-preserved-goal {𝓁}
+combinators-impl-Future-for-JoinAll-F-T-poll-loop-self-preserved generics known =
+    let now = known.loop-self.invariant in
+    let slots = known.loop-self.self-slots in
+    let index = known.loop-self.index in
+    let slot = known.in-Some.field-0 in
+    let there : get_elem? slots index ≡ Some slot.old = grind_qf in
+    let after : known.borrow-deref_mut.new ≡ set slots index slot.new = grind_qf in
+    let within : index + 1 ≤ length known.borrow-deref_mut.new = grind_qf in
+    (rw known.index.is within,
+      λ starts before.
+        subst (AllHold generics.F-Future starts) (sym after)
+          (hold-after generics.F-Future starts slots index slot.old slot.new there known.advance.ensures.holds
+            (now.1 starts before)),
+      λ done.
+        let ready : is_ready slot.new ≡ true = grind_qf in
+        let was : known.loop-self.is_done ≡ true = grind_qf in
+        let next : index + 1 ≡ suc index = omega in
+        rw (known.index.is, after, next) (ready-to slots index slot.old slot.new there ready (now.2 was)))
+
+pub combinators-impl-Future-for-JoinAll-F-T-poll-returns {𝓁} : combinators-impl-Future-for-JoinAll-F-T-poll-returns-goal {𝓁}
+combinators-impl-Future-for-JoinAll-F-T-poll-returns generics known =
+    let its = generics.F-Future in
+    let now = known.loop-self.invariant in
+    let slots = known.loop-self.self-slots in
+    let new = known.args.self.new in
+    let kept : known.borrow-deref_mut.new ≡ slots = grind_qf in
+    let through : length slots ≤ known.loop-self.index = grind_qf in
+    record {
+      advances = λ start before.
+        elim known.if-is_done.branch [
+          | inl way ↦
+              let outputs : way.ready_outputs.result ≡ ready_outputs slots = grind_qf in
+              subst (JoinAllReaches its start new) (sym way.value-is)
+                λ futures pending fresh.
+                  subst (AllGive its futures) (sym outputs)
+                    (give its futures slots (now.1 futures (before futures pending fresh))
+                      (ready-whole slots known.loop-self.index through (now.2 way.if-is_done.is)))
+          | inr way ↦
+              let same : new.slots ≡ slots = grind_qf in
+              subst (JoinAllReaches its start new) (sym way.value-is)
+                λ futures pending fresh.
+                  subst (AllHold its futures) (sym same) (now.1 futures (before futures pending fresh))
+        ];
+      can_finish = λ outputs is.
+        let start : combinators-JoinAll generics.F.Value generics.T.Value = record { slots = ended outputs } in
+        (start, subst (JoinAllReaches its start new) (sym is) (none-begins its outputs));
+      waits = λ _ _. refl;
+    }
+
+pub combinators-join_all-returns {𝓁} : combinators-join_all-returns-goal {𝓁}
+combinators-join_all-returns generics known =
+    let its = generics.F-Future in
+    let futures = known.args.futures in
+    let pending = known.pending_slots.ensures.value in
+    record {
+      lower = λ fresh.
+        known.await-JoinAll.polled _ (λ others began news. fresh-hold its others _ began news) futures pending fresh;
+    }

@@ -12,6 +12,10 @@ use crate::combinators::{race, Either};
 use crate::reactor::Reactor;
 use crate::runtime::Handle;
 
+ghost { from Rattle.core.specs.Numbers.Int.Duration use nanos };
+ghost { from Rattle.std.specs.System.Time use instant };
+ghost { from native.Bool use leb };
+
 /// Waits for `duration`. It can take up to a millisecond longer, and never less.
 ///
 /// A duration that ends past what the clock can count, such as `Duration::MAX`, never ends.
@@ -20,7 +24,10 @@ pub fn sleep(handle: &Handle, duration: Duration) -> Sleep {
 }
 
 /// Waits until `deadline`, and not at all if that has passed.
-pub fn sleep_until(handle: &Handle, deadline: Instant) -> Sleep {
+#[total]
+pub fn sleep_until(handle: &Handle, deadline: Instant) -> Sleep
+    ensures { result.deadline ≡ Some deadline }
+{
     Sleep::new(handle, Some(deadline))
 }
 
@@ -33,7 +40,10 @@ pub struct Sleep {
 }
 
 impl Sleep {
-    fn new(handle: &Handle, deadline: Option<Instant>) -> Sleep {
+    #[total]
+    fn new(handle: &Handle, deadline: Option<Instant>) -> Sleep
+        ensures { result.deadline ≡ deadline }
+    {
         Sleep { reactor: handle.reactor.clone(), deadline, timer: None }
     }
 
@@ -44,14 +54,24 @@ impl Sleep {
     }
 }
 
+#[total]
+fn is_reached(deadline: Instant, now: Instant) -> bool
+    ensures { result ≡ leb (instant deadline) (instant now) }
+{
+    // Its `<=` would do too, but has no contract that a proof could use.
+    deadline.saturating_duration_since(now).is_zero()
+}
+
 impl Future for Sleep {
     type Output = ();
+
+    ghost suspends = { λ it. specs.never_comes it.deadline };
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
         let Some(deadline) = self.deadline else {
             return Poll::Pending;
         };
-        if Instant::now() >= deadline {
+        if is_reached(deadline, Instant::now()) {
             self.disarm();
             return Poll::Ready(());
         }
@@ -84,7 +104,11 @@ impl fmt::Display for Elapsed {
 /// Awaits `future` for at most `duration`, and then drops it, which cancels it.
 ///
 /// If both are ready at the same poll, the future wins.
-pub async fn timeout<F: Future>(handle: &Handle, duration: Duration, future: F) -> Result<F::Output, Elapsed> {
+pub async fn timeout<F: Future>(handle: &Handle, duration: Duration, future: F) -> Result<F::Output, Elapsed>
+    ensures {
+        specs.IsFresh F-Future future → (output : _) → result ≡ Ok output → specs.Gives F-Future future output
+    }
+{
     match race(future, sleep(handle, duration)).await {
         Either::First(output) => Ok(output),
         Either::Second(()) => Err(Elapsed),
@@ -92,7 +116,9 @@ pub async fn timeout<F: Future>(handle: &Handle, duration: Duration, future: F) 
 }
 
 /// Ticks at once, and then once each `period`. It panics if `period` is zero.
-pub fn interval(handle: &Handle, period: Duration) -> Interval {
+pub fn interval(handle: &Handle, period: Duration) -> Interval
+    ensures { result.period ≡ period }
+{
     assert!(!period.is_zero(), "the period of an interval is zero");
     Interval { handle: handle.clone(), period, next: Some(Instant::now()) }
 }
@@ -102,30 +128,43 @@ pub struct Interval {
     handle: Handle,
     period: Duration,
     next: Option<Instant>,
+    ghost passes: { 0 < nanos period },
 }
 
 impl Interval {
     /// Waits for the next tick, and gives the time it was due.
     ///
     /// A call that is dropped before it is ready loses no tick.
-    pub async fn tick(&mut self) -> Instant {
+    pub async fn tick(&mut self) -> Instant
+        ensures due { (due : _) → self.old.next ≡ Some due → result ≡ due }
+        ensures onward {
+            (due next : _) → self.old.next ≡ Some due → self.new.next ≡ Some next
+            → specs.IsTickAfter (instant due) (nanos self.old.period) (instant next)
+        }
+        ensures steady { self.new.period ≡ self.old.period }
+    {
         let Some(due) = self.next else {
             return std::future::pending().await;
         };
         sleep_until(&self.handle, due).await;
-        self.next = self.after(due);
+        self.next = next_tick(due, self.period, Instant::now());
         due
     }
+}
 
-    /// The first time after now that is a whole number of periods after `due`.
-    fn after(&self, due: Instant) -> Option<Instant> {
-        let next = due.checked_add(self.period)?;
-        let now = Instant::now();
-        if next > now {
-            return Some(next);
-        }
-        let into_period = now.saturating_duration_since(next).as_nanos() % self.period.as_nanos();
-        let left = self.period.as_nanos() - into_period;
-        now.checked_add(Duration::new((left / 1_000_000_000) as u64, (left % 1_000_000_000) as u32))
+/// The first time after `now` that is a whole number of periods after `due`, and at least one. `None` is a
+/// time past what the clock can count.
+#[total]
+fn next_tick(due: Instant, period: Duration, now: Instant) -> Option<Instant>
+    requires { 0 < nanos period }
+    ensures ticks { (next : _) → result ≡ Some next → specs.IsNextTick (instant due) (nanos period) (instant now) (instant next) }
+    ensures ends { result ≡ None → 2 ^ 64 * 10 ^ 9 ≤ max (instant due) (instant now) + nanos period }
+{
+    let next = due.checked_add(period)?;
+    if !is_reached(next, now) {
+        return Some(next);
     }
+    let into_period = now.saturating_duration_since(next).as_nanos() % period.as_nanos();
+    let left = period.as_nanos() - into_period;
+    now.checked_add(Duration::new((left / 1_000_000_000) as u64, (left % 1_000_000_000) as u32))
 }

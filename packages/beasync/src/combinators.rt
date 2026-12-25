@@ -1,63 +1,94 @@
 //! Futures made of futures. They run in the task that awaits them, so none needs `Send` or a `Handle`.
 
-use std::future::{poll_fn, Future};
+use std::future::Future;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::pin::{pin, Pin};
-use std::task::Poll;
+use std::task::{Context, Poll};
 
 /// Awaits both at once, and gives both results.
-pub async fn join<A: Future, B: Future>(first: A, second: B) -> (A::Output, B::Output) {
-    let mut first = pin!(first);
-    let mut second = pin!(second);
-    let mut first_output = None;
-    let mut second_output = None;
-    poll_fn(|context| {
-        if first_output.is_none() {
-            if let Poll::Ready(output) = first.as_mut().poll(context) {
-                first_output = Some(output);
+pub async fn join<A: Future, B: Future>(first: A, second: B) -> (A::Output, B::Output)
+    ensures {
+        specs.IsFresh A-Future first → specs.IsFresh B-Future second
+        → specs.Gives A-Future first result.0 × specs.Gives B-Future second result.1
+    }
+{
+    Join { first, second, first_output: None, second_output: None }.await
+}
+
+/// The output of each future waits here for the other one.
+struct Join<A, B, S, T> {
+    pin first: A,
+    pin second: B,
+    first_output: Option<S>,
+    second_output: Option<T>,
+}
+
+impl<S, T, A: Future<Output = S>, B: Future<Output = T>> Future for Join<A, B, S, T> {
+    type Output = (S, T);
+
+    ghost reaches = { specs.JoinReaches A-Future B-Future };
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<(S, T)> {
+        advance(&pin mut self.first, &mut self.first_output, context);
+        advance(&pin mut self.second, &mut self.second_output, context);
+        match (self.first_output.take(), self.second_output.take()) {
+            (Some(first), Some(second)) => Poll::Ready((first, second)),
+            (first, second) => {
+                self.first_output = first;
+                self.second_output = second;
+                Poll::Pending
             }
         }
-        if second_output.is_none() {
-            if let Poll::Ready(output) = second.as_mut().poll(context) {
-                second_output = Some(output);
-            }
-        }
-        if first_output.is_some() && second_output.is_some() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
-    (first_output.unwrap(), second_output.unwrap())
+    }
+}
+
+/// Polls a future, unless its output is there already.
+fn advance<F: Future>(future: Pin<&mut F>, output: &mut Option<F::Output>, context: &mut Context<'_>)
+    ensures {
+        (start : F) → specs.Keeps F-Future start future.old output.old
+        → specs.Keeps F-Future start future.new output.new
+    }
+{
+    if output.is_some() {
+        return;
+    }
+    if let Poll::Ready(value) = future.poll(context) {
+        *output = Some(value);
+    }
 }
 
 /// Awaits all at once, and gives the results in the order of `futures`.
 ///
 /// Each wake polls every future that is still pending, so spawn tasks in place of more than some dozens.
-pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
-    let mut slots: Vec<Slot<F>> = Vec::with_capacity(futures.len());
+pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output>
+    ensures { specs.AllFresh F-Future futures → specs.AllGive F-Future futures result }
+{
+    JoinAll { slots: pending_slots(futures) }.await
+}
+
+struct JoinAll<F, T> {
+    slots: Vec<Slot<F, T>>,
+}
+
+/// A future is dropped as soon as it is ready, and its output takes its place.
+enum Slot<F, T> {
+    Pending(Pin<Box<F>>),
+    Ready(T),
+}
+
+fn pending_slots<F, T>(futures: Vec<F>) -> Vec<Slot<F, T>>
+    ensures { specs.AllPending futures result }
+{
+    let mut slots = Vec::with_capacity(futures.len());
     for future in futures {
         slots.push(Slot::Pending(Box::pin(future)));
     }
-    poll_fn(|context| {
-        let mut is_done = true;
-        for slot in slots.iter_mut() {
-            let output = match slot {
-                Slot::Pending(future) => match future.as_mut().poll(context) {
-                    Poll::Ready(output) => output,
-                    Poll::Pending => {
-                        is_done = false;
-                        continue;
-                    }
-                },
-                Slot::Ready(_) => continue,
-            };
-            *slot = Slot::Ready(output);
-        }
-        if is_done { Poll::Ready(()) } else { Poll::Pending }
-    })
-    .await;
+    slots
+}
+
+fn ready_outputs<F, T>(slots: Vec<Slot<F, T>>) -> Vec<T>
+    ensures { result ≡ specs.ready_outputs slots }
+{
     let mut outputs = Vec::with_capacity(slots.len());
     for slot in slots {
         if let Slot::Ready(output) = slot {
@@ -67,9 +98,40 @@ pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
     outputs
 }
 
-enum Slot<F: Future> {
-    Pending(Pin<Box<F>>),
-    Ready(F::Output),
+impl<T, F: Future<Output = T>> Slot<F, T> {
+    /// Polls the future if it is still pending, and says whether its output is there.
+    fn advance(&mut self, context: &mut Context<'_>) -> bool
+        ensures holds { (start : F) → specs.Holds F-Future start self.old → specs.Holds F-Future start self.new }
+        ensures ready { result ≡ specs.is_ready self.new }
+    {
+        let output = match self {
+            Slot::Pending(future) => match future.as_mut().poll(context) {
+                Poll::Ready(output) => output,
+                Poll::Pending => return false,
+            },
+            Slot::Ready(_) => return true,
+        };
+        *self = Slot::Ready(output);
+        true
+    }
+}
+
+impl<T, F: Future<Output = T>> Future for JoinAll<F, T> {
+    type Output = Vec<T>;
+
+    ghost reaches = { specs.JoinAllReaches F-Future };
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Vec<T>> {
+        let mut is_done = true;
+        let mut index = 0;
+        while let Some(slot) = self.slots.get_mut(index) {
+            if !slot.advance(context) {
+                is_done = false;
+            }
+            index += 1;
+        }
+        if is_done { Poll::Ready(ready_outputs(std::mem::take(&mut self.slots))) } else { Poll::Pending }
+    }
 }
 
 /// Which of the two futures of a `race` was ready first.
@@ -82,31 +144,56 @@ pub enum Either<A, B> {
 /// Awaits both at once until one is ready, and drops the other, which cancels it.
 ///
 /// If both are ready at the same poll, the first wins.
-pub async fn race<A: Future, B: Future>(first: A, second: B) -> Either<A::Output, B::Output> {
-    let mut first = pin!(first);
-    let mut second = pin!(second);
-    poll_fn(|context| {
-        if let Poll::Ready(output) = first.as_mut().poll(context) {
+pub async fn race<A: Future, B: Future>(first: A, second: B) -> Either<A::Output, B::Output>
+    ensures {
+        specs.IsFresh A-Future first → specs.IsFresh B-Future second
+        → specs.Wins A-Future B-Future first second result
+    }
+{
+    Race { first, second }.await
+}
+
+struct Race<A, B> {
+    pin first: A,
+    pin second: B,
+}
+
+impl<A: Future, B: Future> Future for Race<A, B> {
+    type Output = Either<A::Output, B::Output>;
+
+    ghost reaches = { specs.RaceReaches A-Future B-Future };
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Either<A::Output, B::Output>> {
+        if let Poll::Ready(output) = (&pin mut self.first).poll(context) {
             return Poll::Ready(Either::First(output));
         }
-        if let Poll::Ready(output) = second.as_mut().poll(context) {
+        if let Poll::Ready(output) = (&pin mut self.second).poll(context) {
             return Poll::Ready(Either::Second(output));
         }
         Poll::Pending
-    })
-    .await
+    }
 }
 
 /// Lets the other tasks have a turn. A long computation in a task awaits it now and then.
 pub async fn yield_now() {
-    let mut has_yielded = false;
-    poll_fn(|context| {
-        if has_yielded {
+    YieldNow { has_yielded: false }.await
+}
+
+struct YieldNow {
+    has_yielded: bool,
+}
+
+impl Future for YieldNow {
+    type Output = ();
+
+    ghost suspends = { λ it. not it.has_yielded };
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        if self.has_yielded {
             return Poll::Ready(());
         }
-        has_yielded = true;
+        self.has_yielded = true;
         context.waker().wake_by_ref();
         Poll::Pending
-    })
-    .await
+    }
 }

@@ -1,0 +1,19 @@
+mod Channel where
+
+from Rattle.beasync.types use sync-channel-SendError, sync-channel-TrySendError
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≡◌
+
+mod _ {T : Type 0} (value : T) where
+  -- A value that was not sent comes back.
+  abbrev pub Returns : {A : Type 0} → Result A T → Type 0
+  Returns (Ok _) = ⊤
+  Returns (Err back) = back ≡ value
+
+  abbrev pub SendReturns : {A : Type 0} → Result A (sync-channel-SendError T) → Type 0
+  SendReturns (Ok _) = ⊤
+  SendReturns (Err error) = error.field-0 ≡ value
+
+  abbrev pub TrySendReturns : {A : Type 0} → Result A (sync-channel-TrySendError T) → Type 0
+  TrySendReturns (Ok _) = ⊤
+  TrySendReturns (Err (sync-channel-TrySendError.Full back)) = back ≡ value
+  TrySendReturns (Err (sync-channel-TrySendError.Closed back)) = back ≡ value

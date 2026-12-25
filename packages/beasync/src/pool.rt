@@ -9,42 +9,154 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::task::{BoxFuture, Task};
 
+ghost { from Rattle.core.specs.Traits.Cmp use nat_cmp };
+ghost { from Rattle.std.specs.Collections.BTree use entries, lookup };
+ghost { from native.Bool use ltb };
+
 pub(crate) struct Pool {
-    limit: usize,
     next_id: AtomicU64,
-    state: Mutex<State>,
+    state: Mutex<State<Arc<Task>>>,
     /// A task was queued, or the pool closed. Only idle threads wait for it.
     queued: Condvar,
     /// A thread ended. Only `join` waits for it, so it never takes a wake from an idle thread.
     ended: Condvar,
 }
 
-struct State {
-    ready: VecDeque<Arc<Task>>,
+/// Of tasks `T`, which are an `Arc<Task>`. A task reaches its pool, and a proof can't look into a type that
+/// contains itself.
+struct State<T> {
+    ready: VecDeque<T>,
     /// Every task that is not finished, so that `close` reaches the ones that wait.
-    live: BTreeMap<u64, Arc<Task>>,
+    live: BTreeMap<u64, T>,
+    crew: Crew,
+    workers: Vec<thread::ThreadId>,
+    is_closed: bool,
+}
+
+/// How many threads there are, and how many may be.
+struct Crew {
     /// The threads that run or are about to.
     threads: usize,
     idle: usize,
-    workers: Vec<thread::ThreadId>,
-    is_closed: bool,
+    limit: usize,
+    ghost bounded: { threads ≤ limit },
+}
+
+impl Crew {
+    /// Counts one more thread if `queued` tasks are more than the idle threads can take, and the limit allows
+    /// it. `true` asks the caller to start that thread.
+    #[total]
+    fn grow(&mut self, queued: usize) -> bool
+        ensures grows { result ≡ (ltb self.old.idle queued && ltb self.old.threads self.old.limit) }
+        ensures counts { self.new ≡ record { threads = self.old.threads + cond result 1 0; idle = self.old.idle; limit = self.old.limit } }
+    {
+        let needs_thread = self.idle < queued && self.threads < self.limit;
+        if needs_thread {
+            self.threads += 1;
+        }
+        needs_thread
+    }
+
+    fn end_thread(&mut self)
+        ensures { self.old ≡ record { threads = self.new.threads + 1; idle = self.new.idle; limit = self.new.limit } }
+        total_if { ⊤ }
+        panics_only_if { self.old.threads ≡ 0 }
+    {
+        self.threads -= 1;
+    }
+}
+
+/// What needs no lock of its own.
+impl<T> State<T> {
+    /// It counts the first thread, which the caller starts.
+    #[total]
+    fn new(limit: usize) -> State<T>
+        requires { 1 ≤ limit }
+        ensures { (result.crew ≡ record { threads = 1; idle = 0; limit = limit }) × (result.ready ≡ []) × (entries result.live ≡ []) × (result.is_closed ≡ false) }
+    {
+        State {
+            ready: VecDeque::new(),
+            live: BTreeMap::new(),
+            crew: Crew { threads: 1, idle: 0, limit },
+            workers: Vec::new(),
+            is_closed: false,
+        }
+    }
+
+    /// Takes the task in, or gives it back once the pool is closed.
+    fn admit(&mut self, id: u64, task: T) -> Result<(), T>
+        ensures {
+            elim result [
+                | Ok _ ↦ (self.old.is_closed ≡ false) × (lookup (nat_cmp id) (entries self.new.live) ≡ Some task)
+                | Err back ↦ (self.old.is_closed ≡ true) × (back ≡ task) × (self.new ≡ self.old)
+            ]
+        }
+        ensures keeps { (self.new.ready ≡ self.old.ready) × (self.new.crew ≡ self.old.crew) × (self.new.is_closed ≡ self.old.is_closed) }
+    {
+        if self.is_closed {
+            return Err(task);
+        }
+        self.live.insert(id, task);
+        Ok(())
+    }
+
+    /// The task is finished, so it comes back. `true` says that the pool is closed and it was the last one.
+    #[total]
+    fn forget(&mut self, id: u64) -> (Option<T>, bool)
+        ensures had { result.0 ≡ lookup (nat_cmp id) (entries self.old.live) }
+        ensures gone { lookup (nat_cmp id) (entries self.new.live) ≡ None }
+        ensures is_last { result.1 ≡ true → (self.new.is_closed ≡ true) × (entries self.new.live ≡ []) }
+        ensures keeps { (self.new.ready ≡ self.old.ready) × (self.new.crew ≡ self.old.crew) × (self.new.is_closed ≡ self.old.is_closed) }
+    {
+        let task = self.live.remove(&id);
+        (task, self.is_over())
+    }
+
+    /// Queues the task, last in line. `true` asks the caller to start a thread, which is counted already.
+    #[total]
+    fn push(&mut self, task: T) -> bool
+        ensures queues { self.new.ready ≡ self.old.ready ++ [ task ] }
+        ensures starts { result ≡ (ltb self.old.crew.idle (length self.old.ready + 1) && ltb self.old.crew.threads self.old.crew.limit) }
+        ensures counts { self.new.crew.threads ≡ self.old.crew.threads + cond result 1 0 }
+        ensures keeps { (self.new.live ≡ self.old.live) × (self.new.is_closed ≡ self.old.is_closed) }
+    {
+        self.ready.push_back(task);
+        self.crew.grow(self.ready.len())
+    }
+
+    /// The task that waits longest.
+    #[total]
+    fn take(&mut self) -> Option<T>
+        ensures {
+            elim result [
+                | None ↦ (self.old.ready ≡ []) × (self.new ≡ self.old)
+                | Some task ↦ (self.old.ready ≡ task ∷ self.new.ready) × (self.new.crew ≡ self.old.crew)
+                    × (self.new.live ≡ self.old.live) × (self.new.is_closed ≡ self.old.is_closed)
+            ]
+        }
+    {
+        self.ready.pop_front()
+    }
+
+    /// Whether the threads have nothing left to do, now or later.
+    #[total]
+    fn is_over(&self) -> bool
+        ensures ends { result ≡ true → (self.now.is_closed ≡ true) × (entries self.now.live ≡ []) }
+        ensures goes_on { result ≡ false → self.now.is_closed ≡ true → entries self.now.live ≡ [] → ⊥ }
+    {
+        self.is_closed && self.live.is_empty()
+    }
 }
 
 impl Pool {
     /// It starts the first thread at once. So a later start that Linux refuses loses no task: a running
     /// thread gets to it.
-    pub(crate) fn start(limit: usize) -> io::Result<Arc<Pool>> {
+    pub(crate) fn start(limit: usize) -> io::Result<Arc<Pool>>
+        requires { 1 ≤ limit }
+    {
         let pool = Arc::new(Pool {
-            limit,
             next_id: AtomicU64::new(0),
-            state: Mutex::new(State {
-                ready: VecDeque::new(),
-                live: BTreeMap::new(),
-                threads: 1,
-                idle: 0,
-                workers: Vec::new(),
-                is_closed: false,
-            }),
+            state: Mutex::new(State::new(limit)),
             queued: Condvar::new(),
             ended: Condvar::new(),
         });
@@ -63,45 +175,26 @@ impl Pool {
     pub(crate) fn spawn(self: &Arc<Self>, future: BoxFuture) -> Arc<Task> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let task = Arc::new(Task::new(id, self.clone(), future));
-        let is_closed = {
-            let mut state = self.state.lock().unwrap();
-            if !state.is_closed {
-                state.live.insert(id, task.clone());
-            }
-            state.is_closed
-        };
-        if is_closed {
-            task.finish();
-        } else {
-            task.schedule();
+        let admitted = self.state.lock().unwrap().admit(id, task.clone());
+        match admitted {
+            Ok(()) => task.schedule(),
+            Err(_) => task.finish(),
         }
         task
     }
 
     pub(crate) fn push(self: &Arc<Self>, task: Arc<Task>) {
-        let needs_thread = {
-            let mut state = self.state.lock().unwrap();
-            state.ready.push_back(task);
-            let needs_thread = state.idle < state.ready.len() && state.threads < self.limit;
-            if needs_thread {
-                state.threads += 1;
-            }
-            needs_thread
-        };
+        let needs_thread = self.state.lock().unwrap().push(task);
         self.queued.notify_one();
         if needs_thread && self.start_thread().is_err() {
-            self.state.lock().unwrap().threads -= 1;
+            self.state.lock().unwrap().crew.end_thread();
             // The pool may have closed meanwhile, and `join` counts this thread too.
             self.ended.notify_all();
         }
     }
 
     pub(crate) fn forget(&self, id: u64) {
-        let (task, is_last) = {
-            let mut state = self.state.lock().unwrap();
-            let task = state.live.remove(&id);
-            (task, state.is_closed && state.live.is_empty())
-        };
+        let (task, is_last) = self.state.lock().unwrap().forget(id);
         drop(task);
         if is_last {
             self.queued.notify_all();
@@ -128,7 +221,7 @@ impl Pool {
     }
 
     fn take_queued(&self) -> Option<Arc<Task>> {
-        self.state.lock().unwrap().ready.pop_front()
+        self.state.lock().unwrap().take()
     }
 
     /// Waits until every thread of a closed pool has ended. A thread of the pool can't wait for itself,
@@ -139,7 +232,7 @@ impl Pool {
         if state.workers.iter().any(|worker| *worker == this) {
             return;
         }
-        while state.threads > 0 {
+        while state.crew.threads > 0 {
             state = self.ended.wait(state).unwrap();
         }
     }
@@ -153,7 +246,7 @@ impl Pool {
         {
             let mut state = self.state.lock().unwrap();
             state.workers.retain(|worker| *worker != this);
-            state.threads -= 1;
+            state.crew.end_thread();
         }
         self.ended.notify_all();
     }
@@ -161,15 +254,15 @@ impl Pool {
     fn next(&self) -> Option<Arc<Task>> {
         let mut state = self.state.lock().unwrap();
         loop {
-            if let Some(task) = state.ready.pop_front() {
+            if let Some(task) = state.take() {
                 return Some(task);
             }
-            if state.is_closed && state.live.is_empty() {
+            if state.is_over() {
                 return None;
             }
-            state.idle += 1;
+            state.crew.idle += 1;
             state = self.queued.wait(state).unwrap();
-            state.idle -= 1;
+            state.crew.idle -= 1;
         }
     }
 }

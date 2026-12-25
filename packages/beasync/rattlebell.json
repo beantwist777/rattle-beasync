@@ -1,8 +1,7 @@
 {
   "name": "beasync",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "An async runtime: tasks on worker threads, timers, TCP and UDP over epoll, channels, locks, and cancellation by drop.",
   "license": "Apache-2.0",
-  "repository": "https://github.com/beantwist777/rattle-beasync",
   "keywords": ["async", "runtime", "executor", "future", "epoll", "channel", "timer"]
 }

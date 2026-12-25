@@ -2,6 +2,24 @@
 //!
 //! Addresses are `SocketAddr`s, so no call here hides a name lookup that blocks. `resolve` does those.
 
+/// Makes a call on a socket that doesn't block until it is through, and waits in between.
+///
+/// The call moves data only in the poll that ends this, so dropping it before then loses nothing.
+///
+/// It is no `async fn` that takes the call as a closure. The verified build refuses a library that awaits a
+/// public future with a private generic one inside.
+macro_rules! when_ready {
+    ($registration:expr, $direction:expr, $call:expr) => {
+        loop {
+            match Attempt::of($call) {
+                Attempt::Done(result) => break result,
+                Attempt::Again => {}
+                Attempt::Blocks => $registration.ready($direction).await?,
+            }
+        }
+    };
+}
+
 mod connecting;
 mod tcp;
 mod udp;
@@ -12,7 +30,6 @@ pub use udp::UdpSocket;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 
-use crate::reactor::{Direction, Registration};
 use crate::runtime::Handle;
 
 /// Looks up the addresses of a host, on a thread where that may block.
@@ -27,19 +44,27 @@ pub async fn resolve(handle: &Handle, host: &str, port: u16) -> io::Result<Vec<S
     }
 }
 
-/// Makes a call on a socket that doesn't block until it is through, and waits in between.
-///
-/// The call moves data only in the poll that ends this, so dropping it before then loses nothing.
-async fn when_ready<T, F>(registration: &Registration, direction: Direction, mut call: F) -> io::Result<T>
-where
-    F: FnMut() -> io::Result<T>,
-{
-    loop {
-        match call() {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => return result,
+/// What a call on a socket that doesn't block came to.
+enum Attempt<T> {
+    /// It is through, with a value or a fault.
+    Done(io::Result<T>),
+    /// A signal came between, so the call is made again at once.
+    Again,
+    /// The socket has to be ready first. The call has moved no data.
+    Blocks,
+}
+
+impl<T> Attempt<T> {
+    fn of(outcome: io::Result<T>) -> Attempt<T>
+        ensures { specs.Sorts outcome result }
+    {
+        match outcome {
+            Ok(value) => Attempt::Done(Ok(value)),
+            Err(error) => match error.kind() {
+                io::ErrorKind::WouldBlock => Attempt::Blocks,
+                io::ErrorKind::Interrupted => Attempt::Again,
+                _ => Attempt::Done(Err(error)),
+            },
         }
-        registration.ready(direction).await?;
     }
 }

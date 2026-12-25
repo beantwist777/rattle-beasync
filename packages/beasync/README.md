@@ -85,12 +85,36 @@ fn main() -> io::Result<()> {
 
 ## What is proved
 
-`bell check` of bell 0.3.0 accepts version 0.1.0 with the proof kit of Rattle `3237c14`. So Rattle has proved the crate free of
+`bell check` of bell 0.7.0 accepts this package with the proof kit of Rattle `3237c14`. So Rattle has proved the crate free of
 undefined behavior: no data race, no access out of bounds, and no use after free, whatever a safe caller does.
 
-It has not proved that the crate does what its docs say, since no function states a contract yet. A deadlock, a lost wake, or a
-panic would pass `bell check`. The test program looks for those. Every function is partial, so a `#[total]` caller can't call
-them.
+It has also proved what the contracts in `src` say. `specs` defines their words, and `proofs` holds the longer proofs.
+
+- **Combinators.** `join` and `join_all` give the output of each future, in their order. `race`, `timeout`, and `block_on`
+  give the output of the future they name. All of this is for futures that nobody has polled before.
+- **`time`.** Each tick of an `interval` is due a whole number of periods after the one before it.
+- **`sync`.** A value that could not be sent comes back. In the state behind each lock, turns are granted in the order of the
+  calls, no permit lies free while someone waits, a channel gives its values in the order they came, and a `oneshot` gives its
+  value once.
+- **`net`.** `read` and `write` never report more bytes than the slice has. Socket addresses and epoll events have the bytes
+  that Linux expects.
+- **Tasks and timers.** A pool never counts more threads than its limit. A wake during a poll queues the task again. The reactor
+  takes exactly the timers that are due, and waits until the next one.
+
+Most of these steps are private functions on plain data, and `#[total]`: they end and never panic.
+
+These are not proved. The test program looks for them:
+
+- **No deadlock and no lost wake.** The contracts of `std` don't say whom a `Waker` wakes, and a plain `Mutex` or `Condvar` has
+  no contract on what it holds or on the order of locks.
+- **How the steps of several threads fit together,** such as that a permit one task gives back reaches the next. Each step under
+  a lock is proved, and what holds of the state between two steps.
+- **That a `sleep` is never early.** The comparison with the deadline is proved. But the clock's reading is an `io` clause, which
+  no method of a trait can have, and so not `Future::poll`.
+- **What a socket sends and receives.** `std` promises only the most bytes it can be.
+
+Of the public functions, a `#[total]` caller can call `sleep_until`, `Runtime::handle`, `oneshot::channel`, `Mutex::new`,
+`Semaphore::new`, `Semaphore::acquire`, and `Permit::forget`. The others lock, wake, or do IO, if only to print why they panic.
 
 There is one `unsafe` block, in `src/descriptor.rt`, which takes ownership of a descriptor that Linux has just opened.
 

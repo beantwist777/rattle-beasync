@@ -21,6 +21,7 @@ It needs `bell`, and Docker on any machine that is not x86-64 Linux. It builds w
 
 ## Where it departs from the rules of fundamentals
 
+- **The name has no scope.** A package of fundamentals is named `rattlebell__<folder>`.
 - **The root is in the Rust dialect,** so its functions are unconfined: timers, sockets, and threads are IO.
 - **One `unsafe` block,** in `src/descriptor.rt`: it takes ownership of a descriptor that Linux has just opened. `std` has no
   safe way to do that, and its `TcpStream::connect` blocks.

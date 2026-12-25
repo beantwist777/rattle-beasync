@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Lists ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.std.specs.Collections.BTree use Each
+from RattleGenerated.Prelude use List, [], ℕ, ◌++◌, ◌≡◌, ◌≤◌, ◌∷◌
+from native.List use drop
+from std.Path use refl
+
+pub each-joins : {A : Type 0} {P : A → Type 0} (list : List A) (last : A)
+    → Each P list
+    → P last
+    → Each P (list ++ last ∷ [])
+each-joins [] _ _ holds = (holds, tt)
+each-joins (_ ∷ rest) last all holds = (all.0, each-joins rest last all.1 holds)
+
+pub each-from : {A : Type 0} {P Q : A → Type 0} (list : List A)
+    → ((x : A) → P x → Q x)
+    → Each P list
+    → Each Q list
+each-from [] _ _ = tt
+each-from (first ∷ rest) from all = (from first all.0, each-from rest from all.1)
+
+mod _ {A : Type 0} where
+  pub drop-next : (list : List A) (n : ℕ) (first : A) (rest : List A)
+      → first ∷ rest ≡ drop n list
+      → rest ≡ drop (suc n) list
+  drop-next [] zero _ _ is = absurd (grind_qf only is)
+  drop-next [] (suc _) _ _ is = absurd (grind_qf only is)
+  drop-next (_ ∷ _) zero _ _ is = grind_qf only is
+  drop-next (_ ∷ list) (suc n) first rest is = drop-next list n first rest is
+
+  pub drop-past : (list : List A) (n more : ℕ) → n ≤ more → [] ≡ drop n list → [] ≡ drop more list
+  drop-past [] _ zero _ _ = refl
+  drop-past [] _ (suc _) _ _ = refl
+  drop-past (_ ∷ _) zero _ _ is = absurd (grind_qf only is)
+  drop-past (_ ∷ _) (suc _) zero within _ = absurd (omega only within)
+  drop-past (_ ∷ list) (suc n) (suc more) within is = drop-past list n more (omega only within) is

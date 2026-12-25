@@ -29,6 +29,18 @@ pub(crate) struct Task {
     future: Mutex<Option<BoxFuture>>,
 }
 
+/// The phase that a wake leads to, or `None` where it changes nothing.
+#[total]
+fn after_wake(phase: u32) -> Option<u32>
+    ensures { result ≡ specs.after_wake phase }
+{
+    match phase {
+        IDLE => Some(QUEUED),
+        RUNNING => Some(WOKEN),
+        _ => None,
+    }
+}
+
 impl Task {
     pub(crate) fn new(id: u64, pool: Arc<Pool>, future: BoxFuture) -> Task {
         Task {
@@ -48,10 +60,8 @@ impl Task {
     pub(crate) fn schedule(self: &Arc<Self>) {
         loop {
             let phase = self.phase.load(Ordering::SeqCst);
-            let next = match phase {
-                IDLE => QUEUED,
-                RUNNING => WOKEN,
-                _ => return,
+            let Some(next) = after_wake(phase) else {
+                return;
             };
             if self.phase.compare_exchange(phase, next, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                 if next == QUEUED {

@@ -7,10 +7,17 @@ use std::collections::VecDeque;
 use std::lang::rust::native::BTreeSet;
 use std::task::Waker;
 
+ghost { from Rattle.std.specs.Collections.BTree use entries };
+
 pub(crate) struct WaitQueue {
     next_id: u64,
     waiting: VecDeque<Waiter>,
     granted: BTreeSet<u64>,
+    /// The line is in the order of the calls to `enqueue`.
+    ghost rises: { specs.Rise (specs.ids waiting) next_id },
+    ghost issued: { (id : ℕ) → specs.is_granted granted id ≡ true → id < next_id },
+    /// Nobody waits and holds a grant.
+    ghost apart: { (id : ℕ) → specs.IsIn id (specs.ids waiting) → specs.is_granted granted id ≡ false },
 }
 
 struct Waiter {
@@ -19,11 +26,21 @@ struct Waiter {
 }
 
 impl WaitQueue {
-    pub(crate) fn new() -> WaitQueue {
+    #[total]
+    pub(crate) fn new() -> WaitQueue
+        ensures { (result.waiting ≡ []) × (entries result.granted ≡ []) }
+    {
         WaitQueue { next_id: 0, waiting: VecDeque::new(), granted: BTreeSet::new() }
     }
 
-    pub(crate) fn enqueue(&mut self, waker: Waker) -> u64 {
+    /// Joins the line at its end. It panics after 2^64 calls.
+    pub(crate) fn enqueue(&mut self, waker: Waker) -> u64
+        ensures joins { self.new.waiting ≡ self.old.waiting ++ [ record { id = result; waker = waker } ] }
+        ensures keeps { self.new.granted ≡ self.old.granted }
+        ensures is_new { (result ≡ self.old.next_id) × (specs.is_granted self.new.granted result ≡ false) }
+        total_if { ⊤ }
+        panics_only_if { 2 ^ 64 ≤ self.old.next_id + 1 }
+    {
         let id = self.next_id;
         self.next_id += 1;
         self.waiting.push_back(Waiter { id, waker });
@@ -31,39 +48,74 @@ impl WaitQueue {
     }
 
     /// Grants the first waiter its turn. The caller wakes it, after it has let go of its lock.
-    pub(crate) fn grant_next(&mut self) -> Option<Waker> {
+    #[total]
+    pub(crate) fn grant_next(&mut self) -> Option<Waker>
+        ensures first { specs.GrantsFirst self.old self.new result }
+    {
         let first = self.waiting.pop_front()?;
         self.granted.insert(first.id);
         Some(first.waker)
     }
 
     /// Whether `id` had a grant, which is used up.
-    pub(crate) fn take_grant(&mut self, id: u64) -> bool {
+    #[total]
+    pub(crate) fn take_grant(&mut self, id: u64) -> bool
+        ensures had { result ≡ specs.is_granted self.old.granted id }
+        ensures uses { (other : ℕ) → specs.is_granted self.new.granted other ≡ (not (eqb other id) && specs.is_granted self.old.granted other) }
+        ensures counts { specs.grants self.old.granted ≡ specs.grants self.new.granted + cond result 1 0 }
+        ensures keeps { self.new.waiting ≡ self.old.waiting }
+    {
         self.granted.remove(&id)
     }
 
-    /// Gives back the waker it replaces, to be dropped outside the caller's lock.
-    pub(crate) fn renew(&mut self, id: u64, waker: &Waker) -> Option<Waker> {
-        for waiter in self.waiting.iter_mut() {
+    /// Where `id` stands in the line.
+    #[total]
+    fn place_of(&self, id: u64) -> Option<usize>
+        ensures { specs.FindsPlace id (specs.ids self.now.waiting) result }
+    {
+        let mut place = 0;
+        while let Some(waiter) = self.waiting.get(place) {
             if waiter.id == id {
-                if waiter.waker.will_wake(waker) {
-                    return None;
-                }
-                return Some(std::mem::replace(&mut waiter.waker, waker.clone()));
+                return Some(place);
             }
+            place += 1;
         }
         None
     }
 
+    /// Gives back the waker it replaces, to be dropped outside the caller's lock.
+    pub(crate) fn renew(&mut self, id: u64, waker: &Waker) -> Option<Waker>
+        ensures line { specs.ids self.new.waiting ≡ specs.ids self.old.waiting }
+        ensures keeps { self.new.granted ≡ self.old.granted }
+    {
+        let place = self.place_of(id)?;
+        let waiter = self.waiting.get_mut(place)?;
+        if waiter.waker.will_wake(waker) {
+            return None;
+        }
+        Some(std::mem::replace(&mut waiter.waker, waker.clone()))
+    }
+
     /// Takes `id` out of the line, and gives back its waker, to be dropped outside the caller's lock.
-    pub(crate) fn remove(&mut self, id: u64) -> Option<Waker> {
-        let index = self.waiting.iter().position(|waiter| waiter.id == id)?;
-        let waiter = self.waiting.remove(index)?;
+    #[total]
+    pub(crate) fn remove(&mut self, id: u64) -> Option<Waker>
+        ensures leaves { specs.ids self.new.waiting ≡ specs.without id (specs.ids self.old.waiting) }
+        ensures gone { specs.IsIn id (specs.ids self.new.waiting) → ⊥ }
+        ensures keeps { self.new.granted ≡ self.old.granted }
+    {
+        let place = self.place_of(id)?;
+        let waiter = self.waiting.remove(place)?;
         Some(waiter.waker)
     }
 
     /// The wakers of all that wait, who then find out by themselves why.
-    pub(crate) fn wakers(&self) -> Vec<Waker> {
-        self.waiting.iter().map(|waiter| waiter.waker.clone()).collect()
+    pub(crate) fn wakers(&self) -> Vec<Waker>
+        ensures { length result ≡ length self.now.waiting }
+    {
+        let mut wakers = Vec::with_capacity(self.waiting.len());
+        while let Some(waiter) = self.waiting.get(wakers.len()) {
+            wakers.push(waiter.waker.clone());
+        }
+        wakers
     }
 }

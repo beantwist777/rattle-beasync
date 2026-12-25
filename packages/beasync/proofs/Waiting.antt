@@ -1,0 +1,588 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Waiting ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.beasync.crate.needs use
+    wait_queue-impl-WaitQueue-enqueue-invariant_of-self-goal,
+    wait_queue-impl-WaitQueue-grant_next-invariant_of-self-2-goal,
+    wait_queue-impl-WaitQueue-grant_next-returns-clause-first-goal,
+    wait_queue-impl-WaitQueue-place_of-loop-self-preserved-goal,
+    wait_queue-impl-WaitQueue-place_of-returns-goal,
+    wait_queue-impl-WaitQueue-place_of-returns-then-id-id-goal,
+    wait_queue-impl-WaitQueue-remove-invariant_of-self-2-goal,
+    wait_queue-impl-WaitQueue-remove-invariant_of-self-goal,
+    wait_queue-impl-WaitQueue-remove-returns-clause-gone-goal,
+    wait_queue-impl-WaitQueue-remove-returns-clause-leaves-goal,
+    wait_queue-impl-WaitQueue-remove-returns-in_err-place-clause-leaves-goal,
+    wait_queue-impl-WaitQueue-remove-returns-in_err-waiter-clause-gone-goal,
+    wait_queue-impl-WaitQueue-remove-returns-in_err-waiter-clause-leaves-goal,
+    wait_queue-impl-WaitQueue-renew-invariant_of-self-2-goal,
+    wait_queue-impl-WaitQueue-renew-invariant_of-self-then-will_wake-goal,
+    wait_queue-impl-WaitQueue-renew-returns-clause-line-goal,
+    wait_queue-impl-WaitQueue-renew-returns-then-will_wake-clause-line-goal,
+    wait_queue-impl-WaitQueue-take_grant-invariant_of-self-goal,
+    wait_queue-impl-WaitQueue-take_grant-returns-clause-counts-goal,
+    wait_queue-impl-WaitQueue-take_grant-returns-clause-uses-goal
+from Rattle.beasync.crate.proofs.Lists use each-joins
+from Rattle.beasync.specs.Waiting use
+    FindsPlace, HasTurn, IsIn, KeepsTurns, Rise, grants, ids, is_granted, without
+from Rattle.beasync.types use wait_queue-WaitQueue, wait_queue-Waiter
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool, by_ordering, nat_total
+from Rattle.core.specs.Sequences.Slice use Gets, GetsOr, HasAt, IsKept, LendsAt
+from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, BTreeMap, Each, altered
+from Rattle.std.specs.Lemmas.Ordered use lookup-inserted, lookup-removed
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, not, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌<◌,
+    ◌||◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from RattleOwnership.References use MutValue, RefValue
+from native.Bool use ltb
+from native.List use drop, get_elem?, set, take
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ---- The line
+
+mod _ {P : ℕ → Type 0} where
+  each-without : (id : ℕ) (line : List ℕ) → Each P line → Each P (without id line)
+  each-without _ [] _ = tt
+  each-without id (first ∷ rest) all =
+      by_bool (eqb first id) (λ is. rw is all.1) λ is. rw is (all.0, each-without id rest all.1)
+
+  in-each : (line : List ℕ) (id : ℕ) → Each P line → IsIn id line → P id
+  in-each [] _ _ found = absurd found
+  in-each (_ ∷ _) _ all (inl is) = subst P (sym is) all.0
+  in-each (_ ∷ rest) id all (inr later) = in-each rest id all.1 later
+
+pub rise-joins : (line : List ℕ) (next : ℕ) → Rise line next → Rise (line ++ next ∷ []) (next + 1)
+rise-joins [] _ _ = (omega, tt, tt)
+rise-joins (first ∷ rest) next rises =
+    (omega only rises.0, each-joins rest next rises.1 rises.0, rise-joins rest next rises.2)
+
+pub rise-without : (id : ℕ) (line : List ℕ) (next : ℕ) → Rise line next → Rise (without id line) next
+rise-without _ [] _ _ = tt
+rise-without id (first ∷ rest) next rises =
+    by_bool (eqb first id) (λ is. rw is rises.2)
+      λ is. rw is (rises.0, each-without id rest rises.1, rise-without id rest next rises.2)
+
+pub in-joined : (line : List ℕ) (last id : ℕ) → IsIn id (line ++ last ∷ []) → IsIn id line ⊎ (id ≡ last)
+in-joined [] _ _ (inl is) = inr is
+in-joined [] _ _ (inr later) = absurd later
+in-joined (_ ∷ _) _ _ (inl is) = inl (inl is)
+in-joined (_ ∷ rest) last id (inr later) =
+    elim (in-joined rest last id later) [
+      | inl found ↦ inl (inr found)
+      | inr is ↦ inr is
+    ]
+
+pub in-without : (id : ℕ) (line : List ℕ) (other : ℕ) → IsIn other (without id line) → IsIn other line
+in-without _ [] _ found = found
+in-without id (first ∷ rest) other found =
+    by_bool (eqb first id) (λ is. inr (subst (λ test. IsIn other (cond test rest (first ∷ without id rest))) is found))
+      λ is. elim (subst (λ test. IsIn other (cond test rest (first ∷ without id rest))) is found) [
+        | inl same ↦ inl same
+        | inr later ↦ inr (in-without id rest other later)
+      ]
+
+pub without-gone : (id : ℕ) (line : List ℕ) (next : ℕ) → Rise line next → IsIn id (without id line) → ⊥
+without-gone _ [] _ _ found = found
+without-gone id (first ∷ rest) next rises found =
+    let left : (test : Bool) → eqb first id ≡ test → IsIn id (cond test rest (first ∷ without id rest)) =
+      λ _ is. subst (λ test. IsIn id (cond test rest (first ∷ without id rest))) is found in
+    by_bool (eqb first id)
+      (λ is.
+        let after : first < id = in-each rest id rises.1 (left true is) in
+        grind_qf only (is, after))
+      λ is. elim (left false is) [
+        | inl same ↦ grind_qf only (is, same)
+        | inr later ↦ without-gone id rest next rises.2 later
+      ]
+
+pub without-absent : (id : ℕ) (line : List ℕ) → (IsIn id line → ⊥) → without id line ≡ line
+without-absent _ [] _ = refl
+without-absent id (first ∷ rest) absent =
+    by_bool (eqb first id) (λ is. absurd (absent (inl (grind_qf only is))))
+      λ is. rw is (ap (λ line. first ∷ line) (without-absent id rest λ later. absent (inr later)))
+
+in-front : (line : List ℕ) (last id : ℕ) → IsIn id line → IsIn id (line ++ last ∷ [])
+in-front [] _ _ found = absurd found
+in-front (_ ∷ _) _ _ (inl is) = inl is
+in-front (_ ∷ rest) last id (inr later) = inr (in-front rest last id later)
+
+at-end : (line : List ℕ) (last : ℕ) → IsIn last (line ++ last ∷ [])
+at-end [] _ = inl refl
+at-end (_ ∷ rest) last = inr (at-end rest last)
+
+stays-in : (id : ℕ) (line : List ℕ) (other : ℕ)
+    → (other ≡ id → ⊥)
+    → IsIn other line
+    → IsIn other (without id line)
+stays-in _ [] _ _ found = found
+stays-in id (first ∷ rest) other apart (inl same) =
+    let is : eqb first id ≡ false = by_bool (eqb first id) (λ is. absurd (apart (grind_qf only (is, same)))) (λ is. is) in
+    rw is (inl same)
+stays-in id (first ∷ rest) other apart (inr later) =
+    by_bool (eqb first id) (λ is. rw is later) λ is. rw is (inr (stays-in id rest other apart later))
+
+is-at : (line : List ℕ) (place id : ℕ) → get_elem? line place ≡ Some id → IsIn id line
+is-at [] _ _ at = absurd (grind_qf only at)
+is-at (_ ∷ _) zero _ at = inl (grind_qf only at)
+is-at (_ ∷ rest) (suc place) id at = inr (is-at rest place id at)
+
+-- ---- The waiters
+
+pub ids-joins : (waiting : List wait_queue-Waiter) (last : wait_queue-Waiter)
+    → ids (waiting ++ last ∷ []) ≡ ids waiting ++ last.id ∷ []
+ids-joins [] _ = refl
+ids-joins (first ∷ rest) last = ap (λ line. first.id ∷ line) (ids-joins rest last)
+
+pub id-at : (waiting : List wait_queue-Waiter) (place : ℕ) (waiter : wait_queue-Waiter)
+    → get_elem? waiting place ≡ Some waiter
+    → get_elem? (ids waiting) place ≡ Some waiter.id
+id-at [] _ _ at = absurd (grind_qf only at)
+id-at (_ ∷ _) zero _ at = grind_qf only at
+id-at (_ ∷ rest) (suc place) waiter at = id-at rest place waiter at
+
+pub is-absent : (waiting : List wait_queue-Waiter) (id : ℕ)
+    → ((place : ℕ) → place < length waiting → get_elem? (ids waiting) place ≡ Some id → ⊥)
+    → IsIn id (ids waiting)
+    → ⊥
+is-absent [] _ _ found = found
+is-absent (_ ∷ _) _ nowhere (inl is) = nowhere 0 omega (ap Some (sym is))
+is-absent (_ ∷ rest) id nowhere (inr later) =
+    is-absent rest id (λ place within at. nowhere (suc place) (omega only within) at) later
+
+pub ids-replaced : (waiting : List wait_queue-Waiter) (place : ℕ) (old new : wait_queue-Waiter)
+    → get_elem? waiting place ≡ Some old
+    → new.id ≡ old.id
+    → ids (set waiting place new) ≡ ids waiting
+ids-replaced [] _ _ _ _ _ = refl
+ids-replaced (first ∷ rest) zero old new at same = grind_qf only (at, same)
+ids-replaced (first ∷ rest) (suc place) old new at same =
+    ap (λ line. first.id ∷ line) (ids-replaced rest place old new at same)
+
+one_more : (n : ℕ) → n + 1 ≡ suc n
+one_more n = omega
+
+ids-taken_out : (waiting : List wait_queue-Waiter) (place next id : ℕ)
+    → Rise (ids waiting) next
+    → get_elem? (ids waiting) place ≡ Some id
+    → ids (take place waiting ++ drop (suc place) waiting) ≡ without id (ids waiting)
+ids-taken_out [] _ _ _ _ at = absurd (grind_qf only at)
+ids-taken_out (first ∷ rest) zero _ id _ at =
+    let is : eqb first.id id ≡ true = grind_qf only at in
+    rw is refl
+ids-taken_out (first ∷ rest) (suc place) next id rises at =
+    let after : first.id < id = in-each (ids rest) id rises.1 (is-at (ids rest) place id at) in
+    let other : eqb first.id id ≡ false = grind_qf only after in
+    rw other (ap (λ line. first.id ∷ line) (ids-taken_out rest place next id rises.2 at))
+
+pub ids-removed : (waiting left : List wait_queue-Waiter) (place next id : ℕ)
+    → Rise (ids waiting) next
+    → get_elem? (ids waiting) place ≡ Some id
+    → left ≡ take place waiting ++ drop (place + 1) waiting
+    → ids left ≡ without id (ids waiting)
+ids-removed waiting left place next id rises at is =
+    ap ids is
+    ∙ ap (λ after. ids (take place waiting ++ drop after waiting)) (one_more place)
+    ∙ ids-taken_out waiting place next id rises at
+
+pub ids-renewed : (whole : MutValue (List wait_queue-Waiter)) (place : ℕ) (part : MutValue wait_queue-Waiter)
+    (lent : Option (MutValue wait_queue-Waiter))
+    → GetsOr (place < length whole.old) (LendsAt whole place) (IsKept whole) lent
+    → lent ≡ Some part
+    → part.new.id ≡ part.old.id
+    → ids whole.new ≡ ids whole.old
+ids-renewed whole place part lent gets is same =
+    let lends : LendsAt whole place part =
+      (subst (GetsOr (place < length whole.old) (LendsAt whole place) (IsKept whole)) is gets).1 in
+    ap ids lends.1 ∙ ids-replaced whole.old place part.old part.new lends.0 same
+
+first-of : (waiting left : List wait_queue-Waiter) (first : wait_queue-Waiter)
+    → get_elem? waiting 0 ≡ Some first
+    → left ≡ drop 1 waiting
+    → waiting ≡ first ∷ left
+first-of [] _ _ at _ = absurd (grind_qf only at)
+first-of (_ ∷ _) _ _ at is = grind_qf only (at, is)
+
+-- ---- The grants
+
+same_test : (x y : ℕ) → is_eq (nat_cmp x y) ≡ eqb x y
+same_test x y = grind_qf
+
+mod _ (granted : BTreeMap ℕ (Unit {0})) (id : ℕ) where
+  pub granted-inserted : (other : ℕ)
+      → Ascends nat_cmp granted
+      → is_granted (altered (nat_cmp id) (Some (id, tt)) (Some tt) granted) other
+        ≡ (eqb other id || is_granted granted other)
+  granted-inserted other ascends =
+      grind_qf only (lookup-inserted nat_total id tt other granted ascends, same_test other id)
+
+  pub granted-removed : (other : ℕ)
+      → Ascends nat_cmp granted
+      → is_granted (altered (nat_cmp id) None None granted) other
+        ≡ (not (eqb other id) && is_granted granted other)
+  granted-removed other ascends =
+      grind_qf only (lookup-removed nat_total id other granted ascends, same_test other id)
+
+pub grants-inserted : (granted : BTreeMap ℕ (Unit {0})) (id : ℕ)
+    → is_granted granted id ≡ false
+    → grants (altered (nat_cmp id) (Some (id, tt)) (Some tt) granted) ≡ grants granted + 1
+grants-inserted [] _ _ = refl
+grants-inserted (first ∷ rest) id absent =
+    by_ordering (nat_cmp id first.0) (λ e. grind_qf only e) (λ e. absurd (grind_qf only (e, absent)))
+      λ e. grind_qf only (e, grants-inserted rest id (grind_qf only (e, absent)))
+
+pub grants-removed : (granted : BTreeMap ℕ (Unit {0})) (id : ℕ)
+    → grants granted
+      ≡ grants (altered (nat_cmp id) None None granted) + cond (is_granted granted id) 1 0
+grants-removed [] _ = refl
+grants-removed (first ∷ rest) id =
+    by_ordering (nat_cmp id first.0) (λ e. grind_qf only e) (λ e. grind_qf only e)
+      λ e. grind_qf only (e, grants-removed rest id)
+
+-- ---- The turns
+
+pub turns-joined : (old new : wait_queue-WaitQueue) (last : wait_queue-Waiter)
+    → new.waiting ≡ old.waiting ++ last ∷ []
+    → new.granted ≡ old.granted
+    → ((id : ℕ) → HasTurn old id → HasTurn new id) × HasTurn new last.id
+turns-joined old new last joins keeps =
+    let line : ids new.waiting ≡ ids old.waiting ++ last.id ∷ [] =
+      ap ids joins ∙ ids-joins old.waiting last in
+    ((λ id turn.
+        elim turn [
+          | inl waits ↦ inl (subst (IsIn id) (sym line) (in-front (ids old.waiting) last.id id waits))
+          | inr has ↦ inr (grind_qf only (has, keeps))
+        ]),
+      inl (subst (IsIn last.id) (sym line) (at-end (ids old.waiting) last.id)))
+
+pub turns-granted : (old new : wait_queue-WaitQueue) (first : wait_queue-Waiter)
+    → old.waiting ≡ first ∷ new.waiting
+    → ((id : ℕ) → is_granted new.granted id ≡ (eqb id first.id || is_granted old.granted id))
+    → KeepsTurns old new
+turns-granted old new first split grants_it id =
+    let line : ids old.waiting ≡ first.id ∷ ids new.waiting = ap ids split in
+    ((λ turn.
+        elim turn [
+          | inl waits ↦ elim (subst (IsIn id) line waits) [
+              | inl is ↦ inr (grind_qf only (grants_it id, is))
+              | inr later ↦ inl later
+            ]
+          | inr has ↦ inr (grind_qf only (grants_it id, has))
+        ]),
+      λ turn.
+        elim turn [
+          | inl waits ↦ inl (subst (IsIn id) (sym line) (inr waits))
+          | inr has ↦ by_bool (eqb id first.id)
+              (λ is. inl (subst (IsIn id) (sym line) (inl (grind_qf only is))))
+              λ is. inr (grind_qf only (grants_it id, is, has))
+        ])
+
+-- `id` has left the line and given up its grant.
+pub turns-left : (old taken new : wait_queue-WaitQueue) (id : ℕ)
+    → ((other : ℕ)
+      → is_granted taken.granted other ≡ (not (eqb other id) && is_granted old.granted other))
+    → taken.waiting ≡ old.waiting
+    → ids new.waiting ≡ without id (ids taken.waiting)
+    → new.granted ≡ taken.granted
+    → (other : ℕ)
+    → (other ≡ id → ⊥)
+    → HasTurn old other
+    → HasTurn new other
+turns-left old taken new id uses same leaves keeps other apart turn =
+    let line : ids new.waiting ≡ without id (ids old.waiting) =
+      leaves ∙ ap (λ waiting. without id (ids waiting)) same in
+    elim turn [
+      | inl waits ↦ inl (subst (IsIn other) (sym line) (stays-in id (ids old.waiting) other apart waits))
+      | inr has ↦ by_bool (eqb other id) (λ is. absurd (apart (grind_qf only is)))
+          λ is. inr (grind_qf only (uses other, keeps, is, has))
+    ]
+
+-- ---- The functions of `WaitQueue`
+
+pub wait_queue-impl-WaitQueue-enqueue-invariant_of-self {𝓁} :
+    wait_queue-impl-WaitQueue-enqueue-invariant_of-self-goal {𝓁}
+wait_queue-impl-WaitQueue-enqueue-invariant_of-self known =
+    let old = known.args.self.old in
+    let given = known.ranges.self-invariant in
+    let line : ids known.borrow-push_back.new ≡ ids old.waiting ++ old.next_id ∷ [] =
+      grind_qf only
+        (known.push_back.ensures.value,
+          ids-joins old.waiting (record { id = old.next_id; waker = known.args.waker })) in
+    record {
+      rises = subst (λ line. Rise line (old.next_id + 1)) (sym line)
+        (rise-joins (ids old.waiting) old.next_id given.rises);
+      issued = λ id is. omega only (given.issued id is);
+      apart = λ id found.
+        elim (in-joined (ids old.waiting) old.next_id id (subst (IsIn id) line found)) [
+          | inl before ↦ given.apart id before
+          | inr is ↦ by_bool (is_granted old.granted id)
+              (λ granted. let below : id < old.next_id = given.issued id granted in absurd (omega only (below, is)))
+              (λ none. none)
+        ];
+    }
+
+pub wait_queue-impl-WaitQueue-grant_next-invariant_of-self-2 {𝓁} : wait_queue-impl-WaitQueue-grant_next-invariant_of-self-2-goal {𝓁}
+wait_queue-impl-WaitQueue-grant_next-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    let given = known.ranges.self-invariant in
+    let first = known.in_ok-first.field-0 in
+    let left = known.borrow-pop_front.new in
+    let at : get_elem? old.waiting 0 ≡ Some first =
+      grind_qf only (known.pop_front-first.ensures.first, known.in_ok-first.is) in
+    let rises : Rise (first.id ∷ ids left) old.next_id =
+      subst (λ waiting. Rise (ids waiting) old.next_id)
+        (first-of old.waiting left first at known.pop_front-first.ensures.rest) given.rises in
+    let apart : (id : ℕ) → IsIn id (first.id ∷ ids left) → is_granted old.granted id ≡ false =
+      subst (λ waiting. (id : ℕ) → IsIn id (ids waiting) → is_granted old.granted id ≡ false)
+        (first-of old.waiting left first at known.pop_front-first.ensures.rest) given.apart in
+    let alters = known.insert.ensures.value.1 in
+    let grants_it : (id : ℕ)
+          → is_granted known.borrow-insert.new id ≡ (eqb id first.id || is_granted old.granted id) =
+      λ id. grind_qf only (alters.1, granted-inserted old.granted first.id id (alters.0).0.ascends) in
+    record {
+      rises = rises.2;
+      issued = λ id is.
+        by_bool (eqb id first.id) (λ same. grind_qf only (same, rises.0))
+          λ other. given.issued id (grind_qf only (grants_it id, other, is));
+      apart = λ id found.
+        let after : first.id < id = in-each (ids left) id rises.1 found in
+        grind_qf only (grants_it id, after, apart id (inr found));
+    }
+
+pub wait_queue-impl-WaitQueue-grant_next-returns-clause-first {𝓁} : wait_queue-impl-WaitQueue-grant_next-returns-clause-first-goal {𝓁}
+wait_queue-impl-WaitQueue-grant_next-returns-clause-first known =
+    let old = known.args.self.old in
+    let given = known.ranges.self-invariant in
+    let first = known.in_ok-first.field-0 in
+    let left = known.borrow-pop_front.new in
+    let at : get_elem? old.waiting 0 ≡ Some first =
+      grind_qf only (known.pop_front-first.ensures.first, known.in_ok-first.is) in
+    let split = first-of old.waiting left first at known.pop_front-first.ensures.rest in
+    let free : is_granted old.granted first.id ≡ false =
+      given.apart first.id (subst (λ waiting. IsIn first.id (ids waiting)) (sym split) (inl refl)) in
+    let alters = known.insert.ensures.value.1 in
+    (first,
+      grind_qf only (split, known.end-self),
+      refl,
+      (λ id.
+        grind_qf only
+          (known.end-self, alters.1, granted-inserted old.granted first.id id (alters.0).0.ascends)),
+      grind_qf only (known.end-self, alters.1, grants-inserted old.granted first.id free))
+
+pub wait_queue-impl-WaitQueue-take_grant-invariant_of-self {𝓁} : wait_queue-impl-WaitQueue-take_grant-invariant_of-self-goal {𝓁}
+wait_queue-impl-WaitQueue-take_grant-invariant_of-self known =
+    let old = known.args.self.old in
+    let given = known.ranges.self-invariant in
+    let alters = known.remove.ensures.removes.1 in
+    let takes : (id : ℕ)
+          → is_granted known.borrow-remove.new id ≡ (not (eqb id known.args.id) && is_granted old.granted id) =
+      λ id. grind_qf only (alters.1, granted-removed old.granted known.args.id id (alters.0).0.ascends) in
+    record {
+      rises = given.rises;
+      issued = λ id is. given.issued id (grind_qf only (takes id, is));
+      apart = λ id found. grind_qf only (takes id, given.apart id found);
+    }
+
+pub wait_queue-impl-WaitQueue-take_grant-returns-clause-uses {𝓁} : wait_queue-impl-WaitQueue-take_grant-returns-clause-uses-goal {𝓁}
+wait_queue-impl-WaitQueue-take_grant-returns-clause-uses known =
+    λ other.
+      let alters = known.remove.ensures.removes.1 in
+      grind_qf only
+        (known.end-self, alters.1,
+          granted-removed known.args.self.old.granted known.args.id other (alters.0).0.ascends)
+
+pub wait_queue-impl-WaitQueue-take_grant-returns-clause-counts {𝓁} : wait_queue-impl-WaitQueue-take_grant-returns-clause-counts-goal {𝓁}
+wait_queue-impl-WaitQueue-take_grant-returns-clause-counts known =
+    let removes = known.remove.ensures.removes in
+    grind_qf only
+      (known.end-self, removes.0, (removes.1).1, grants-removed known.args.self.old.granted known.args.id)
+
+-- What the loop of `place_of` reads.
+is-here : (waiting : List wait_queue-Waiter) (place : ℕ) (waiter : RefValue wait_queue-Waiter)
+    (read : Option (RefValue wait_queue-Waiter))
+    → Gets (place < length waiting) (λ it. HasAt waiting place it.now) read
+    → read ≡ Some waiter
+    → (place < length waiting) × (get_elem? (ids waiting) place ≡ Some waiter.now.id)
+is-here waiting place waiter read gets is =
+    let has = subst (Gets (place < length waiting) (λ it. HasAt waiting place it.now)) is gets in
+    (has.0, id-at waiting place waiter.now has.1)
+
+pub wait_queue-impl-WaitQueue-place_of-returns-then-id-id {𝓁} : wait_queue-impl-WaitQueue-place_of-returns-then-id-id-goal {𝓁}
+wait_queue-impl-WaitQueue-place_of-returns-then-id-id known =
+    let waiting = known.args.self.now.waiting in
+    let here = is-here waiting known.loop-self.place known.in-Some.field-0 known.get.result
+      known.get.ensures.value known.in-Some.is in
+    here.1 ∙ ap Some known.if-id-id.is
+
+pub wait_queue-impl-WaitQueue-place_of-loop-self-preserved {𝓁} : wait_queue-impl-WaitQueue-place_of-loop-self-preserved-goal {𝓁}
+wait_queue-impl-WaitQueue-place_of-loop-self-preserved known =
+    let waiting = known.args.self.now.waiting in
+    let place = known.loop-self.place in
+    let here = is-here waiting place known.in-Some.field-0 known.get.result known.get.ensures.value
+      known.in-Some.is in
+    (omega only (here.0, known.place.is),
+      λ earlier within at.
+        by_bool (ltb earlier place)
+          (λ before. known.loop-self.invariant.1 earlier (grind_qf only before) at)
+          λ not_before.
+            let same : earlier ≡ place = grind_qf only (not_before, within, known.place.is) in
+            grind_qf only (same, at, here.1, known.if-id-id.is))
+
+pub wait_queue-impl-WaitQueue-place_of-returns {𝓁} : wait_queue-impl-WaitQueue-place_of-returns-goal {𝓁}
+wait_queue-impl-WaitQueue-place_of-returns known =
+    let waiting = known.args.self.now.waiting in
+    let place = known.loop-self.place in
+    let past : place < length waiting → ⊥ =
+      subst (Gets (place < length waiting) (λ it. HasAt waiting place it.now)) known.in-None.is
+        known.get.ensures.value in
+    is-absent waiting known.args.id
+      λ earlier within at.
+        by_bool (ltb earlier place)
+          (λ before. known.loop-self.invariant.1 earlier (grind_qf only before) at)
+          λ not_before. past (grind_qf only (not_before, within))
+
+pub wait_queue-impl-WaitQueue-renew-invariant_of-self-then-will_wake {𝓁} : wait_queue-impl-WaitQueue-renew-invariant_of-self-then-will_wake-goal {𝓁}
+wait_queue-impl-WaitQueue-renew-invariant_of-self-then-will_wake known =
+    let old = known.args.self.old in
+    let line : ids known.borrow-get_mut.new ≡ ids old.waiting =
+      ids-renewed (record { old = old.waiting; new = known.borrow-get_mut.new }) known.in_ok-place.field-0
+        known.in_ok-waiter.field-0 known.get_mut-waiter.result known.get_mut-waiter.ensures.value
+        known.in_ok-waiter.is (grind_qf only known.end-waiter) in
+    let given = known.ranges.self-invariant in
+    record {
+      rises = subst (λ line. Rise line old.next_id) (sym line) given.rises;
+      issued = given.issued;
+      apart = λ id found. given.apart id (subst (IsIn id) line found);
+    }
+
+pub wait_queue-impl-WaitQueue-renew-returns-then-will_wake-clause-line {𝓁} : wait_queue-impl-WaitQueue-renew-returns-then-will_wake-clause-line-goal {𝓁}
+wait_queue-impl-WaitQueue-renew-returns-then-will_wake-clause-line known =
+    let old = known.args.self.old in
+    let line : ids known.borrow-get_mut.new ≡ ids old.waiting =
+      ids-renewed (record { old = old.waiting; new = known.borrow-get_mut.new }) known.in_ok-place.field-0
+        known.in_ok-waiter.field-0 known.get_mut-waiter.result known.get_mut-waiter.ensures.value
+        known.in_ok-waiter.is (grind_qf only known.end-waiter) in
+    grind_qf only (known.end-self, line)
+
+pub wait_queue-impl-WaitQueue-renew-invariant_of-self-2 {𝓁} : wait_queue-impl-WaitQueue-renew-invariant_of-self-2-goal {𝓁}
+wait_queue-impl-WaitQueue-renew-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    let line : ids known.borrow-get_mut.new ≡ ids old.waiting =
+      ids-renewed (record { old = old.waiting; new = known.borrow-get_mut.new }) known.in_ok-place.field-0
+        known.in_ok-waiter.field-0 known.get_mut-waiter.result known.get_mut-waiter.ensures.value
+        known.in_ok-waiter.is (grind_qf only known.end-waiter) in
+    let given = known.ranges.self-invariant in
+    record {
+      rises = subst (λ line. Rise line old.next_id) (sym line) given.rises;
+      issued = given.issued;
+      apart = λ id found. given.apart id (subst (IsIn id) line found);
+    }
+
+pub wait_queue-impl-WaitQueue-renew-returns-clause-line {𝓁} : wait_queue-impl-WaitQueue-renew-returns-clause-line-goal {𝓁}
+wait_queue-impl-WaitQueue-renew-returns-clause-line known =
+    let old = known.args.self.old in
+    let line : ids known.borrow-get_mut.new ≡ ids old.waiting =
+      ids-renewed (record { old = old.waiting; new = known.borrow-get_mut.new }) known.in_ok-place.field-0
+        known.in_ok-waiter.field-0 known.get_mut-waiter.result known.get_mut-waiter.ensures.value
+        known.in_ok-waiter.is (grind_qf only known.end-waiter) in
+    grind_qf only (known.end-self, line)
+
+pub wait_queue-impl-WaitQueue-remove-returns-in_err-place-clause-leaves {𝓁} : wait_queue-impl-WaitQueue-remove-returns-in_err-place-clause-leaves-goal {𝓁}
+wait_queue-impl-WaitQueue-remove-returns-in_err-place-clause-leaves known =
+    let line = ids known.args.self.old.waiting in
+    let absent : IsIn known.args.id line → ⊥ =
+      subst (FindsPlace known.args.id line) known.in_err-place.is known.place_of-place.ensures.value in
+    grind_qf only (known.end-self, without-absent known.args.id line absent)
+
+pub wait_queue-impl-WaitQueue-remove-invariant_of-self {𝓁} : wait_queue-impl-WaitQueue-remove-invariant_of-self-goal {𝓁}
+wait_queue-impl-WaitQueue-remove-invariant_of-self known =
+    let old = known.args.self.old in
+    let given = known.ranges.self-invariant in
+    let at : get_elem? (ids old.waiting) known.in_ok-place.field-0 ≡ Some known.args.id =
+      subst (FindsPlace known.args.id (ids old.waiting)) known.in_ok-place.is
+        known.place_of-place.ensures.value in
+    let line : ids known.borrow-remove.new ≡ without known.args.id (ids old.waiting) =
+      ids-removed old.waiting known.borrow-remove.new known.in_ok-place.field-0 old.next_id known.args.id
+        given.rises at known.remove-waiter.ensures.rest in
+    record {
+      rises = subst (λ line. Rise line old.next_id) (sym line)
+        (rise-without known.args.id (ids old.waiting) old.next_id given.rises);
+      issued = given.issued;
+      apart = λ id found.
+        given.apart id (in-without known.args.id (ids old.waiting) id (subst (IsIn id) line found));
+    }
+
+pub wait_queue-impl-WaitQueue-remove-invariant_of-self-2 {𝓁} : wait_queue-impl-WaitQueue-remove-invariant_of-self-2-goal {𝓁}
+wait_queue-impl-WaitQueue-remove-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    let given = known.ranges.self-invariant in
+    let at : get_elem? (ids old.waiting) known.in_ok-place.field-0 ≡ Some known.args.id =
+      subst (FindsPlace known.args.id (ids old.waiting)) known.in_ok-place.is
+        known.place_of-place.ensures.value in
+    let line : ids known.borrow-remove.new ≡ without known.args.id (ids old.waiting) =
+      ids-removed old.waiting known.borrow-remove.new known.in_ok-place.field-0 old.next_id known.args.id
+        given.rises at known.remove-waiter.ensures.rest in
+    record {
+      rises = subst (λ line. Rise line old.next_id) (sym line)
+        (rise-without known.args.id (ids old.waiting) old.next_id given.rises);
+      issued = given.issued;
+      apart = λ id found.
+        given.apart id (in-without known.args.id (ids old.waiting) id (subst (IsIn id) line found));
+    }
+
+pub wait_queue-impl-WaitQueue-remove-returns-in_err-waiter-clause-leaves {𝓁} : wait_queue-impl-WaitQueue-remove-returns-in_err-waiter-clause-leaves-goal {𝓁}
+wait_queue-impl-WaitQueue-remove-returns-in_err-waiter-clause-leaves known =
+    let old = known.args.self.old in
+    let given = known.ranges.self-invariant in
+    let at : get_elem? (ids old.waiting) known.in_ok-place.field-0 ≡ Some known.args.id =
+      subst (FindsPlace known.args.id (ids old.waiting)) known.in_ok-place.is
+        known.place_of-place.ensures.value in
+    let line : ids known.borrow-remove.new ≡ without known.args.id (ids old.waiting) =
+      ids-removed old.waiting known.borrow-remove.new known.in_ok-place.field-0 old.next_id known.args.id
+        given.rises at known.remove-waiter.ensures.rest in
+    grind_qf only (known.end-self, line)
+
+pub wait_queue-impl-WaitQueue-remove-returns-clause-leaves {𝓁} : wait_queue-impl-WaitQueue-remove-returns-clause-leaves-goal {𝓁}
+wait_queue-impl-WaitQueue-remove-returns-clause-leaves known =
+    let old = known.args.self.old in
+    let given = known.ranges.self-invariant in
+    let at : get_elem? (ids old.waiting) known.in_ok-place.field-0 ≡ Some known.args.id =
+      subst (FindsPlace known.args.id (ids old.waiting)) known.in_ok-place.is
+        known.place_of-place.ensures.value in
+    let line : ids known.borrow-remove.new ≡ without known.args.id (ids old.waiting) =
+      ids-removed old.waiting known.borrow-remove.new known.in_ok-place.field-0 old.next_id known.args.id
+        given.rises at known.remove-waiter.ensures.rest in
+    grind_qf only (known.end-self, line)
+
+pub wait_queue-impl-WaitQueue-remove-returns-in_err-waiter-clause-gone {𝓁} : wait_queue-impl-WaitQueue-remove-returns-in_err-waiter-clause-gone-goal {𝓁}
+wait_queue-impl-WaitQueue-remove-returns-in_err-waiter-clause-gone known =
+    let old = known.args.self.old in
+    let given = known.ranges.self-invariant in
+    let at : get_elem? (ids old.waiting) known.in_ok-place.field-0 ≡ Some known.args.id =
+      subst (FindsPlace known.args.id (ids old.waiting)) known.in_ok-place.is
+        known.place_of-place.ensures.value in
+    let line : ids known.borrow-remove.new ≡ without known.args.id (ids old.waiting) =
+      ids-removed old.waiting known.borrow-remove.new known.in_ok-place.field-0 old.next_id known.args.id
+        given.rises at known.remove-waiter.ensures.rest in
+    let ends : ids known.args.self.new.waiting ≡ without known.args.id (ids old.waiting) =
+      grind_qf only (known.end-self, line) in
+    λ found.
+      without-gone known.args.id (ids old.waiting) old.next_id given.rises
+        (subst (IsIn known.args.id) ends found)
+
+pub wait_queue-impl-WaitQueue-remove-returns-clause-gone {𝓁} : wait_queue-impl-WaitQueue-remove-returns-clause-gone-goal {𝓁}
+wait_queue-impl-WaitQueue-remove-returns-clause-gone known =
+    let old = known.args.self.old in
+    let given = known.ranges.self-invariant in
+    let at : get_elem? (ids old.waiting) known.in_ok-place.field-0 ≡ Some known.args.id =
+      subst (FindsPlace known.args.id (ids old.waiting)) known.in_ok-place.is
+        known.place_of-place.ensures.value in
+    let line : ids known.borrow-remove.new ≡ without known.args.id (ids old.waiting) =
+      ids-removed old.waiting known.borrow-remove.new known.in_ok-place.field-0 old.next_id known.args.id
+        given.rises at known.remove-waiter.ensures.rest in
+    let ends : ids known.args.self.new.waiting ≡ without known.args.id (ids old.waiting) =
+      grind_qf only (known.end-self, line) in
+    λ found.
+      without-gone known.args.id (ids old.waiting) old.next_id given.rises
+        (subst (IsIn known.args.id) ends found)

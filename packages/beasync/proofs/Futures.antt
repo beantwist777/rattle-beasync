@@ -1,0 +1,160 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Futures ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beasync.crate.needs use
+    combinators-impl-Future-for-Join-A-B-S-T-poll-returns-goal,
+    combinators-impl-Future-for-Race-A-B-poll-returns-in-Ready-2-goal,
+    combinators-impl-Future-for-Race-A-B-poll-returns-in-Ready-goal,
+    combinators-impl-Future-for-YieldNow-poll-returns-then-has_yielded-goal, combinators-join-returns-goal,
+    combinators-race-returns-goal,
+    park-block_on-loop-future-preserved-goal, park-block_on-returns-in-Ready-goal
+from Rattle.beasync.specs.Combinators use HasNone, JoinReaches, Keeps, RaceReaches, Wins
+from Rattle.beasync.types use combinators-Either, combinators-Join, combinators-Race
+from Rattle.core.contracts use future-Future-Members
+from RattleGenerated.Prelude use None, Option, Poll, Some, false, inl, inr, not, ◌≡◌
+from std.Path use refl, subst, sym
+
+-- ---- `block_on`
+
+pub park-block_on-loop-future-preserved {𝓁} : park-block_on-loop-future-preserved-goal {𝓁}
+park-block_on-loop-future-preserved generics known =
+    λ fresh.
+      subst (λ result. generics.F-Future.reaches known.args.future known.borrow-poll.new result) known.in-Pending.is
+        (known.poll.ensures.advances known.args.future (known.loop-future.invariant fresh))
+
+pub park-block_on-returns-in-Ready {𝓁} : park-block_on-returns-in-Ready-goal {𝓁}
+park-block_on-returns-in-Ready generics known =
+    λ fresh.
+      (known.borrow-poll.new,
+        subst (λ result. generics.F-Future.reaches known.args.future known.borrow-poll.new result) known.in-Ready.is
+          (known.poll.ensures.advances known.args.future (known.loop-future.invariant fresh)))
+
+-- ---- `race`
+
+pub combinators-impl-Future-for-Race-A-B-poll-returns-in-Ready {𝓁} : combinators-impl-Future-for-Race-A-B-poll-returns-in-Ready-goal {𝓁}
+combinators-impl-Future-for-Race-A-B-poll-returns-in-Ready generics known =
+    let one = generics.A-Future in
+    let output = known.in-Ready.field-0 in
+    let ends =
+      subst
+        (λ (now : combinators-Race generics.A.Value generics.B.Value).
+          (start : combinators-Race generics.A.Value generics.B.Value)
+          → one.reaches start.first known.borrow-poll.new (Poll.Ready output)
+          → RaceReaches one generics.B-Future start now (Poll.Ready (combinators-Either.First output)))
+        (sym known.end-self) λ _ reached. reached in
+    record {
+      advances = λ start before.
+        ends start
+          (subst (λ result. one.reaches start.first known.borrow-poll.new result) known.in-Ready.is
+            (known.poll.ensures.advances start.first before.0));
+      can_finish = λ given is.
+        let from = known.poll.ensures.can_finish output known.in-Ready.is in
+        let start : combinators-Race generics.A.Value generics.B.Value =
+          record { first = from.0; second = known.args.self.old.second } in
+        (start,
+          ends start (subst (λ result. one.reaches from.0 known.borrow-poll.new result) known.in-Ready.is from.1));
+      waits = λ _ _. refl;
+    }
+
+pub combinators-impl-Future-for-Race-A-B-poll-returns-in-Ready-2 {𝓁} : combinators-impl-Future-for-Race-A-B-poll-returns-in-Ready-2-goal {𝓁}
+combinators-impl-Future-for-Race-A-B-poll-returns-in-Ready-2 generics known =
+    let other = generics.B-Future in
+    let output = known.in-Ready-poll.field-0 in
+    let ends =
+      subst
+        (λ (now : combinators-Race generics.A.Value generics.B.Value).
+          (start : combinators-Race generics.A.Value generics.B.Value)
+          → other.reaches start.second known.borrow-poll-3.new (Poll.Ready output)
+          → RaceReaches generics.A-Future other start now (Poll.Ready (combinators-Either.Second output)))
+        (sym known.end-self) λ _ reached. reached in
+    record {
+      advances = λ start before.
+        ends start
+          (subst (λ result. other.reaches start.second known.borrow-poll-3.new result) known.in-Ready-poll.is
+            (known.poll-2.ensures.advances start.second before.1));
+      can_finish = λ given is.
+        let from = known.poll-2.ensures.can_finish output known.in-Ready-poll.is in
+        let start : combinators-Race generics.A.Value generics.B.Value =
+          record { first = known.args.self.old.first; second = from.0 } in
+        (start,
+          ends start
+            (subst (λ result. other.reaches from.0 known.borrow-poll-3.new result) known.in-Ready-poll.is from.1));
+      waits = λ _ _. refl;
+    }
+
+won {𝓁} : {A B S T : Type 0} (one : future-Future-Members {𝓁, 𝓁} A S) (other : future-Future-Members {𝓁, 𝓁} B T)
+    (start last : combinators-Race A B) (result : combinators-Either S T)
+    → RaceReaches one other start last (Poll.Ready result)
+    → Wins one other start.first start.second result
+won _ _ _ last (combinators-Either.First _) reached = (last.first, reached)
+won _ _ _ last (combinators-Either.Second _) reached = (last.second, reached)
+
+pub combinators-race-returns {𝓁} : combinators-race-returns-goal {𝓁}
+combinators-race-returns generics known =
+    let reached = known.await-Race.polled in
+    let last = known.await-Race.future in
+    record {
+      lower = λ first second.
+        won generics.A-Future generics.B-Future (record { first = known.args.first; second = known.args.second }) last
+          known.await-Race.result (reached _ (first, second));
+    }
+
+-- ---- `join`
+
+pub combinators-impl-Future-for-Join-A-B-S-T-poll-returns {𝓁} : combinators-impl-Future-for-Join-A-B-S-T-poll-returns-goal {𝓁}
+combinators-impl-Future-for-Join-A-B-S-T-poll-returns generics known =
+    let one = generics.A-Future in
+    let other = generics.B-Future in
+    let new = known.args.self.new in
+    let first = known.borrow-advance.new in
+    let second = known.borrow-advance-4.new in
+    record {
+      advances = λ start before.
+        let kept :
+              HasNone start
+              → Keeps one start.first first known.take.result × Keeps other start.second second known.take-2.result =
+          λ none.
+            (subst (Keeps one start.first first) (sym known.take.ensures.value)
+                (known.advance.ensures.value start.first (before none).0),
+              subst (Keeps other start.second second) (sym known.take-2.ensures.value)
+                (known.advance-2.ensures.value start.second (before none).1)) in
+        elim known.after-match.branch [
+          | inl way ↦
+              subst (JoinReaches one other start new) (sym way.value-is)
+                λ none.
+                  ((first, subst (Keeps one start.first first) way.in-Some.is (kept none).0),
+                    (second, subst (Keeps other start.second second) way.in-Some-2.is (kept none).1))
+          | inr way ↦
+              subst (JoinReaches one other start new) (sym way.value-is)
+                (subst
+                  (λ (now : combinators-Join generics.A.Value generics.B.Value generics.S.Value generics.T.Value).
+                    HasNone start
+                    → Keeps one start.first now.first now.first_output
+                      × Keeps other start.second now.second now.second_output)
+                  (sym known.end-self)
+                  λ none.
+                    (subst (Keeps one start.first first) (sym way.self-first_output-is) (kept none).0,
+                      subst (Keeps other start.second second) (sym way.self-second_output-is) (kept none).1))
+        ];
+      can_finish = λ outputs is.
+        let old = known.args.self.old in
+        let start : combinators-Join generics.A.Value generics.B.Value generics.S.Value generics.T.Value =
+          record { first = old.first; second = old.second; first_output = Some outputs.0; second_output = None } in
+        (start, subst (JoinReaches one other start new) (sym is) λ none. absurd (grind_qf only none.0));
+      waits = λ _ _. refl;
+    }
+
+pub combinators-join-returns {𝓁} : combinators-join-returns-goal {𝓁}
+combinators-join-returns generics known =
+    let reached = known.await-Join.polled in
+    record { lower = λ first second. reached _ (λ _. (first, second)) (refl, refl); }
+
+-- ---- `yield_now`
+
+pub combinators-impl-Future-for-YieldNow-poll-returns-then-has_yielded {𝓁} : combinators-impl-Future-for-YieldNow-poll-returns-then-has_yielded-goal {𝓁}
+combinators-impl-Future-for-YieldNow-poll-returns-then-has_yielded known =
+    record {
+      advances = λ _ _. tt;
+      can_finish = λ _ _. (known.args.self.old, tt);
+      waits = λ _ _. subst (λ it. not it ≡ false) (sym known.if-has_yielded.is) refl;
+    }

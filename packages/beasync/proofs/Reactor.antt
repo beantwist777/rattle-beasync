@@ -1,0 +1,141 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Reactor ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beasync.crate.needs use
+    reactor-impl-State-set_timer-returns-clause-others-goal,
+    reactor-impl-State-set_timer-returns-clause-sets-goal,
+    reactor-impl-State-take_due-loop-self-preserved-goal,
+    reactor-impl-State-take_due-returns-then-deadline-now-clause-fires-goal,
+    reactor-take_wakers-loop-waiters-preserved-goal, reactor-take_wakers-returns-goal
+from Rattle.beasync.crate.proofs.Lists use each-from, each-joins
+from Rattle.beasync.specs.Reactor use TakesDue, Timer, Waits, deadline, timer_cmp, wait_millis
+from Rattle.beasync.specs.Waiting use Waker
+from Rattle.beasync.types use reactor-State
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool, nat_total, then_total, total_on
+from Rattle.core.specs.Traits.Cmp use IsTotalOrder, Less, is_eq
+from Rattle.core.specs.Traits.Iterator use YieldsFirst
+from Rattle.std.specs.Collections.BTree use Ascends, Each, entries, values
+from Rattle.std.specs.Lemmas.Ordered use lookup-inserted
+from RattleGenerated.Prelude use
+    List, Some, [], eqb, false, inl, inr, true, ℕ, ◌&&◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from native.List use get_elem?
+from std.List use append-nil, append_assoc, map-append
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+timers_total : IsTotalOrder timer_cmp
+timers_total =
+    then_total (total_on (λ (timer : ℕ × ℕ). timer.0) nat_total)
+      (then_total (total_on (λ (timer : ℕ × ℕ). timer.1) nat_total)
+        (total_on (λ (_ : ℕ × ℕ). 0) nat_total))
+
+not_after : (one other : ℕ × ℕ) → timer_cmp one other ≡ Less → one.0 ≤ other.0
+not_after one other is = grind_qf only is
+
+same_timer : (one other : ℕ × ℕ) → is_eq (timer_cmp one other) ≡ (eqb one.0 other.0 && eqb one.1 other.1)
+same_timer one other = grind_qf
+
+-- The map is sorted, so if its first timer isn't due, none is.
+all_later : (now : ℕ) (timers : List Timer) (first : Timer)
+    → Ascends timer_cmp timers
+    → get_elem? timers 0 ≡ Some first
+    → now < deadline first
+    → Each (λ timer. now < deadline timer) timers × Waits now timers (Some (wait_millis now (deadline first)))
+all_later _ [] _ _ at _ = absurd (grind_qf only at)
+all_later now (head ∷ rest) first ascends at later =
+    let is : head ≡ first = grind_qf only at in
+    let head_later : now < deadline head = subst (λ timer. now < deadline timer) (sym is) later in
+    ((head_later,
+        each-from rest
+          (λ timer before. omega only (head_later, not_after head.0 timer.0 before))
+          ascends.0),
+      ap (λ timer. Some (wait_millis now (deadline timer))) (sym is))
+
+pub reactor-impl-State-take_due-returns-then-deadline-now-clause-fires {𝓁} : reactor-impl-State-take_due-returns-then-deadline-now-clause-fires-goal {𝓁}
+reactor-impl-State-take_due-returns-then-deadline-now-clause-fires known =
+    let timers = entries known.loop-self.self-timers in
+    let given = known.loop-self.invariant in
+    let found = known.in-Some.field-0 in
+    let at : get_elem? timers 0 ≡ Some (found.0.now, found.1.now) =
+      grind_qf only (known.first_key_value-deadline.ensures.value, known.in-Some.is) in
+    let rest =
+      all_later known.args.now timers (found.0.now, found.1.now) known.is_empty.ensures.valid.ascends at
+        known.if-deadline-now.is in
+    subst
+      (λ (state : reactor-State).
+        TakesDue known.args.now (entries known.args.self.old.timers) (entries state.timers) known.loop-self.due
+          (Some known.millis_until.result))
+      (sym known.end-self)
+      (given.0, given.1, given.2, given.3, rest.0,
+        subst (λ wait. Waits known.args.now timers (Some wait)) (sym known.millis_until.ensures.value) rest.1)
+
+pub reactor-impl-State-take_due-loop-self-preserved {𝓁} : reactor-impl-State-take_due-loop-self-preserved-goal {𝓁}
+reactor-impl-State-take_due-loop-self-preserved known =
+    let timers = entries known.loop-self.self-timers in
+    let next = entries known.borrow-pop_first.new in
+    let given = known.loop-self.invariant in
+    let found = known.in-Some.field-0 in
+    let at : get_elem? timers 0 ≡ Some (found.0.now, found.1.now) =
+      grind_qf only (known.first_key_value-deadline.ensures.value, known.in-Some.is) in
+    elim known.after-match-pop_first.branch [
+      | inl way ↦
+          let timer : Timer = way.in-Some-pop_first.field-0 in
+          let split : timers ≡ timer ∷ next =
+            subst (λ popped. YieldsFirst timers popped next) way.in-Some-pop_first.is known.pop_first.ensures.value in
+          let is : timer ≡ (found.0.now, found.1.now) = grind_qf only (split, at) in
+          let is_due : deadline timer ≤ known.args.now = grind_qf only (is, known.if-deadline-now.is) in
+          (given.0 ++ timer ∷ [],
+            given.1 ∙ ap (λ list. given.0 ++ list) split ∙ sym (append_assoc given.0 (timer ∷ []) next),
+            way.due-is ∙ way.push.ensures.value ∙ ap (λ list. list ++ timer.1 ∷ []) given.2
+              ∙ sym (map-append (λ (it : Timer). it.1) given.0 (timer ∷ [])),
+            each-joins given.0 timer given.3 is_due)
+      | inr way ↦
+          let ended =
+            subst (λ popped. YieldsFirst timers popped next) way.in-None-pop_first.is known.pop_first.ensures.value in
+          absurd (grind_qf only (ended.0, at))
+    ]
+
+pub reactor-take_wakers-loop-waiters-preserved {𝓁} : reactor-take_wakers-loop-waiters-preserved-goal {𝓁}
+reactor-take_wakers-loop-waiters-preserved known =
+    let waiters = entries known.loop-waiters.waiters in
+    let next = entries known.borrow-pop_first.new in
+    let popped = known.in-Some.field-0 in
+    let split : waiters ≡ popped ∷ next =
+      subst (λ popped. YieldsFirst waiters popped next) known.in-Some.is known.pop_first.ensures.value in
+    ap (λ list. list ++ values next) known.push.ensures.value
+    ∙ append_assoc known.loop-waiters.woken (popped.1 ∷ []) (values next)
+    ∙ ap (λ list. known.loop-waiters.woken ++ values list) (sym split)
+    ∙ known.loop-waiters.invariant
+
+pub reactor-impl-State-set_timer-returns-clause-sets {𝓁} : reactor-impl-State-set_timer-returns-clause-sets-goal {𝓁}
+reactor-impl-State-set_timer-returns-clause-sets known =
+    let key : ℕ × ℕ = (known.args.deadline, known.args.id) in
+    let alters = known.insert-old.ensures.value.1 in
+    let finds =
+      lookup-inserted timers_total key known.args.waker key (entries known.args.self.old.timers)
+        (alters.0).0.ascends in
+    grind_qf only (known.end-self, alters.1, finds, same_timer key key)
+
+pub reactor-impl-State-set_timer-returns-clause-others {𝓁} : reactor-impl-State-set_timer-returns-clause-others-goal {𝓁}
+reactor-impl-State-set_timer-returns-clause-others known =
+    λ other apart.
+      let key : ℕ × ℕ = (known.args.deadline, known.args.id) in
+      let alters = known.insert-old.ensures.value.1 in
+      let finds =
+        lookup-inserted timers_total key known.args.waker other (entries known.args.self.old.timers)
+          (alters.0).0.ascends in
+      let not_same : is_eq (timer_cmp other key) ≡ false =
+        by_bool (is_eq (timer_cmp other key))
+          (λ is. absurd (apart (grind_qf only (is, same_timer other key))))
+          λ is. is in
+      grind_qf only (known.end-self, alters.1, finds, not_same)
+
+pub reactor-take_wakers-returns {𝓁} : reactor-take_wakers-returns-goal {𝓁}
+reactor-take_wakers-returns known =
+    let waiters = entries known.loop-waiters.waiters in
+    let ended =
+      subst (λ popped. YieldsFirst waiters popped (entries known.borrow-pop_first.new)) known.in-None.is
+        known.pop_first.ensures.value in
+    (known.end-waiters ∙ ended.1,
+      known.end-woken ∙ sym (append-nil known.loop-waiters.woken)
+      ∙ ap (λ list. known.loop-waiters.woken ++ values list) (sym ended.0)
+      ∙ known.loop-waiters.invariant)

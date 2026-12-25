@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Oneshot ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beasync.specs.Waiting use Waker
+from Rattle.beasync.types use sync-oneshot-State, sync-semaphore-Closed
+from RattleGenerated.Prelude use Bool, Err, None, Ok, Option, Poll, Result, Some, false, true, ◌≡◌
+
+mod _ {T : Type 0} where
+  abbrev pub is_empty : sync-oneshot-State T → Bool
+  is_empty (sync-oneshot-State.Empty _) = true
+  is_empty (sync-oneshot-State.Sent _) = false
+  is_empty sync-oneshot-State.Closed = false
+
+  abbrev pub is_closed : sync-oneshot-State T → Bool
+  is_closed (sync-oneshot-State.Empty _) = false
+  is_closed (sync-oneshot-State.Sent _) = false
+  is_closed sync-oneshot-State.Closed = true
+
+  -- The value gets in once, and only while the receiver is there.
+  abbrev pub Sends : (old new : sync-oneshot-State T) → T → Result (Option Waker) T → Type 0
+  Sends (sync-oneshot-State.Empty waker) new value result =
+      (new ≡ sync-oneshot-State.Sent value) × (result ≡ Ok waker)
+  Sends (sync-oneshot-State.Sent kept) new value result =
+      (new ≡ sync-oneshot-State.Sent kept) × (result ≡ Err value)
+  Sends sync-oneshot-State.Closed new value result =
+      (new ≡ sync-oneshot-State.Closed) × (result ≡ Err value)
+
+  -- The sender is gone. A value that it sent stays.
+  abbrev pub GivesUp : (old new : sync-oneshot-State T) → Option Waker → Type 0
+  GivesUp (sync-oneshot-State.Empty waker) new result = (new ≡ sync-oneshot-State.Closed) × (result ≡ waker)
+  GivesUp (sync-oneshot-State.Sent kept) new result = (new ≡ sync-oneshot-State.Sent kept) × (result ≡ None)
+  GivesUp sync-oneshot-State.Closed new result = (new ≡ sync-oneshot-State.Closed) × (result ≡ None)
+
+  -- The value comes out once, and a receiver that waits leaves its newest waker.
+  abbrev pub Receives : (old new : sync-oneshot-State T) (waker : Waker)
+      → Poll (Result T sync-semaphore-Closed)
+      → (unused : Option Waker)
+      → Type 0
+  Receives (sync-oneshot-State.Empty before) new waker result unused =
+      (new ≡ sync-oneshot-State.Empty (Some waker)) × (result ≡ Poll.Pending) × (unused ≡ before)
+  Receives (sync-oneshot-State.Sent value) new waker result unused =
+      (new ≡ sync-oneshot-State.Closed) × (result ≡ Poll.Ready (Ok value)) × (unused ≡ Some waker)
+  Receives sync-oneshot-State.Closed new waker result unused =
+      (new ≡ sync-oneshot-State.Closed) × (result ≡ Poll.Ready (Err (record {}))) × (unused ≡ Some waker)

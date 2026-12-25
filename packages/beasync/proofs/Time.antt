@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Time ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beasync.crate.needs use time-next_tick-returns-clause-ticks-goal
+from Rattle.beasync.specs use IsNextTick
+from Rattle.core.specs.Numbers.Int.Duration use nanos
+from Rattle.std.specs.System.Time use IsLater, instant
+from RattleGenerated.Prelude use inl, inr, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.Nat use div-add-mod, mod-lt, mul-suc
+from std.Path use refl, subst, sym
+
+-- The rest of the period that has begun leads to the next tick.
+lands : (due period now left : ℕ)
+    → 0 < period
+    → due + period ≤ now
+    → left ≡ period - (now - (due + period)) % period
+    → IsNextTick due period now (now + left)
+lands due period now left positive reached is =
+    let past = now - (due + period) in
+    let whole = past / period in
+    let parts = div-add-mod past period in
+    let small = mod-lt past positive in
+    ((whole + 1, omega only (is, reached, parts, small, mul-suc period (whole + 1), mul-suc period whole)),
+      omega only (is, small),
+      inr (omega only (is, small)))
+
+pub time-next_tick-returns-clause-ticks {𝓁} : time-next_tick-returns-clause-ticks-goal {𝓁}
+time-next_tick-returns-clause-ticks known next is =
+    let args = known.args in
+    let due = instant args.due in
+    let period = nanos args.period in
+    let now = instant args.now in
+    let first = subst (IsLater instant due args.period) known.in_ok-next.is known.checked_add-next.ensures.value in
+    let last = subst (IsLater instant now known.new.result) is known.checked_add.ensures.value in
+    let over : due + period ≤ now = grind_qf in
+    let into : known.rem-into_period.result ≡ (now - (due + period)) % period = grind_qf in
+    let left : known.sub-left.result ≡ period - (now - (due + period)) % period = grind_qf in
+    let held : nanos known.new.result ≡ known.sub-left.result = grind_qf in
+    subst (IsNextTick due period now) (sym (grind_qf only (last, held, left)))
+      (lands due period now known.sub-left.result known.requires over left)

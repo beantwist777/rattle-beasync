@@ -9,6 +9,8 @@ use std::task::{Context, Poll, Waker};
 
 use crate::wait_queue::WaitQueue;
 
+ghost { from native.List use drop };
+
 /// The other end is gone, or the semaphore was closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Closed;
@@ -42,55 +44,152 @@ pub struct Semaphore {
 }
 
 struct State {
-    /// Free permits. While anyone waits there are none, so nobody can overtake the line.
     permits: usize,
     waiters: WaitQueue,
     is_closed: bool,
+    /// Nobody waits while a permit is free, so nobody can overtake the line.
+    ghost fair: { is_closed ≡ false → 0 < permits → waiters.waiting ≡ [] },
+}
+
+/// What needs no lock of its own. A permit is free, granted to a waiter that has not seen it yet, or out;
+/// `specs.available` counts the first two.
+impl State {
+    #[total]
+    fn new(permits: usize) -> State
+        ensures { (specs.available result ≡ permits) × (result.waiters.waiting ≡ []) × (result.is_closed ≡ false) }
+    {
+        State { permits, waiters: WaitQueue::new(), is_closed: false }
+    }
+
+    #[total]
+    fn try_take(&mut self) -> Result<(), TryAcquireError>
+        ensures outcome { specs.Takes self.old self.new result }
+        ensures keeps { (self.new.waiters ≡ self.old.waiters) × (self.new.is_closed ≡ self.old.is_closed) }
+    {
+        if self.is_closed {
+            return Err(TryAcquireError::Closed);
+        }
+        if self.permits == 0 {
+            return Err(TryAcquireError::NoPermits);
+        }
+        self.permits -= 1;
+        Ok(())
+    }
+
+    /// Adds permits, which go first to those who wait. The caller wakes them outside the lock.
+    fn add(&mut self, count: usize) -> Vec<Waker>
+        ensures conserves { specs.available self.new ≡ specs.available self.old + count }
+        ensures first_come { self.new.waiters.waiting ≡ drop count self.old.waiters.waiting }
+        ensures keeps { self.new.is_closed ≡ self.old.is_closed }
+        ensures wakes { length result ≡ length self.old.waiters.waiting - length self.new.waiters.waiting }
+        ensures stands { specs.KeepsTurns self.old.waiters self.new.waiters }
+        total_if { ⊤ }
+        panics_only_if { 2 ^ usize_bits ≤ self.old.permits + count }
+    {
+        let mut woken = Vec::new();
+        let mut left = count;
+        while left > 0 {
+            match self.waiters.grant_next() {
+                Some(waker) => woken.push(waker),
+                None => {
+                    self.permits += left;
+                    break;
+                }
+            }
+            left -= 1;
+        }
+        woken
+    }
+
+    /// One poll of an `Acquire`, whose place in line is `waiter`. The caller drops the waker outside the lock.
+    fn poll_turn(&mut self, waiter: &mut Option<u64>, waker: &Waker) -> (Poll<Result<(), Closed>>, Option<Waker>)
+        ensures outcome { specs.Turns self.old self.new waiter.old waiter.new result.0 }
+        ensures others {
+            (id : ℕ) → (waiter.old ≡ Some id → ⊥) → specs.HasTurn self.old.waiters id → specs.HasTurn self.new.waiters id
+        }
+        ensures keeps { self.new.is_closed ≡ self.old.is_closed }
+    {
+        let Some(id) = *waiter else {
+            return match self.try_take() {
+                Ok(()) => (Poll::Ready(Ok(())), None),
+                Err(TryAcquireError::Closed) => (Poll::Ready(Err(Closed)), None),
+                Err(TryAcquireError::NoPermits) => {
+                    *waiter = Some(self.waiters.enqueue(waker.clone()));
+                    (Poll::Pending, None)
+                }
+            };
+        };
+        let has_grant = self.waiters.take_grant(id);
+        if self.is_closed {
+            // A grant from before the close goes back unused.
+            if has_grant {
+                self.permits += 1;
+            }
+            *waiter = None;
+            return (Poll::Ready(Err(Closed)), self.waiters.remove(id));
+        }
+        if has_grant {
+            *waiter = None;
+            return (Poll::Ready(Ok(())), None);
+        }
+        (Poll::Pending, self.waiters.renew(id, waker))
+    }
+
+    /// Takes `id` out of the line, and passes on a grant that it has not seen. The caller drops the first waker
+    /// and wakes the others, both outside the lock.
+    fn leave(&mut self, id: u64) -> (Option<Waker>, Vec<Waker>)
+        ensures conserves { specs.available self.new ≡ specs.available self.old }
+        ensures leaves { specs.HasTurn self.new.waiters id → ⊥ }
+        ensures others { (other : ℕ) → (other ≡ id → ⊥) → specs.HasTurn self.old.waiters other → specs.HasTurn self.new.waiters other }
+        ensures keeps { self.new.is_closed ≡ self.old.is_closed }
+        total_if { ⊤ }
+        panics_only_if { 2 ^ usize_bits ≤ self.old.permits + 1 }
+    {
+        let had_grant = self.waiters.take_grant(id);
+        let old = self.waiters.remove(id);
+        let woken = if had_grant { self.add(1) } else { Vec::new() };
+        (old, woken)
+    }
+
+    /// The wakers are those of all that wait.
+    fn close(&mut self) -> Vec<Waker>
+        ensures closes { self.new.is_closed ≡ true }
+        ensures keeps { (self.new.permits ≡ self.old.permits) × (self.new.waiters ≡ self.old.waiters) }
+        ensures wakes { length result ≡ length self.old.waiters.waiting }
+    {
+        self.is_closed = true;
+        self.waiters.wakers()
+    }
+}
+
+fn wake_all(wakers: Vec<Waker>) {
+    for waker in wakers {
+        waker.wake();
+    }
 }
 
 impl Semaphore {
+    #[total]
     pub fn new(permits: usize) -> Semaphore {
-        Semaphore { state: Mutex::new(State { permits, waiters: WaitQueue::new(), is_closed: false }) }
+        Semaphore { state: Mutex::new(State::new(permits)) }
     }
 
     /// Waits for a permit, which goes back when it is dropped.
+    #[total]
     pub fn acquire(&self) -> Acquire<'_> {
         Acquire { semaphore: self, waiter: None }
     }
 
     /// A permit if one is free now.
     pub fn try_acquire(&self) -> Result<Permit<'_>, TryAcquireError> {
-        let mut state = self.state.lock().unwrap();
-        if state.is_closed {
-            return Err(TryAcquireError::Closed);
-        }
-        if state.permits == 0 {
-            return Err(TryAcquireError::NoPermits);
-        }
-        state.permits -= 1;
+        self.state.lock().unwrap().try_take()?;
         Ok(Permit { semaphore: self })
     }
 
     /// Adds permits, which go first to those who wait.
     pub fn add_permits(&self, count: usize) {
-        let mut woken = Vec::new();
-        {
-            let mut state = self.state.lock().unwrap();
-            let mut left = count;
-            while left > 0 {
-                match state.waiters.grant_next() {
-                    Some(waker) => woken.push(waker),
-                    None => {
-                        state.permits += left;
-                        break;
-                    }
-                }
-                left -= 1;
-            }
-        }
-        for waker in woken {
-            waker.wake();
-        }
+        let woken = self.state.lock().unwrap().add(count);
+        wake_all(woken);
     }
 
     pub fn available_permits(&self) -> usize {
@@ -99,14 +198,8 @@ impl Semaphore {
 
     /// From now on every `acquire` gives `Closed`, also those that wait. Permits that are out stay valid.
     pub fn close(&self) {
-        let woken: Vec<Waker> = {
-            let mut state = self.state.lock().unwrap();
-            state.is_closed = true;
-            state.waiters.wakers()
-        };
-        for waker in woken {
-            waker.wake();
-        }
+        let woken = self.state.lock().unwrap().close();
+        wake_all(woken);
     }
 
     pub fn is_closed(&self) -> bool {
@@ -125,38 +218,13 @@ impl<'a> Future for Acquire<'a> {
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Result<Permit<'a>, Closed>> {
         let semaphore = self.semaphore;
-        let mut state = semaphore.state.lock().unwrap();
-        let Some(id) = self.waiter else {
-            if state.is_closed {
-                return Poll::Ready(Err(Closed));
-            }
-            if state.permits > 0 {
-                state.permits -= 1;
-                return Poll::Ready(Ok(Permit { semaphore }));
-            }
-            self.waiter = Some(state.waiters.enqueue(context.waker().clone()));
-            return Poll::Pending;
-        };
-        let has_grant = state.waiters.take_grant(id);
-        if state.is_closed {
-            // A grant from before the close goes back unused.
-            if has_grant {
-                state.permits += 1;
-            }
-            self.waiter = None;
-            let old = state.waiters.remove(id);
-            drop(state);
-            drop(old);
-            return Poll::Ready(Err(Closed));
-        }
-        if has_grant {
-            self.waiter = None;
-            return Poll::Ready(Ok(Permit { semaphore }));
-        }
-        let old = state.waiters.renew(id, context.waker());
-        drop(state);
+        let (turn, old) = semaphore.state.lock().unwrap().poll_turn(&mut self.waiter, context.waker());
         drop(old);
-        Poll::Pending
+        match turn {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(Permit { semaphore })),
+            Poll::Ready(Err(closed)) => Poll::Ready(Err(closed)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -165,14 +233,9 @@ impl Drop for Acquire<'_> {
         let Some(id) = self.waiter else {
             return;
         };
-        let mut state = self.semaphore.state.lock().unwrap();
-        let had_grant = state.waiters.take_grant(id);
-        let old = state.waiters.remove(id);
-        drop(state);
+        let (old, woken) = self.semaphore.state.lock().unwrap().leave(id);
         drop(old);
-        if had_grant {
-            self.semaphore.add_permits(1);
-        }
+        wake_all(woken);
     }
 }
 
@@ -183,6 +246,7 @@ pub struct Permit<'a> {
 
 impl Permit<'_> {
     /// Takes the permit out for good, until someone calls `add_permits`.
+    #[total]
     pub fn forget(self) {
         std::mem::forget(self);
     }

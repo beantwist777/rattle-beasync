@@ -14,7 +14,7 @@ use crate::sync::{Semaphore, TryAcquireError};
 pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     assert!(capacity > 0, "the capacity of a channel is zero");
     let shared = Arc::new(Shared {
-        queue: Mutex::new(Queue { values: VecDeque::new(), is_abandoned: false }),
+        queue: Mutex::new(Queue::new()),
         room: Semaphore::new(capacity),
         filled: Semaphore::new(0),
         senders: AtomicUsize::new(1),
@@ -27,6 +27,58 @@ struct Queue<T> {
     values: VecDeque<T>,
     /// The last receiver is gone. It is set under the lock that a send needs, so no value comes in after it.
     is_abandoned: bool,
+    /// No value is left behind where nobody can receive it.
+    ghost none_left: { is_abandoned ≡ true → values ≡ [] },
+}
+
+impl<T> Queue<T> {
+    #[total]
+    fn new() -> Queue<T>
+        ensures { (result.values ≡ []) × (result.is_abandoned ≡ false) }
+    {
+        Queue { values: VecDeque::new(), is_abandoned: false }
+    }
+
+    /// Adds the value at the end, or gives it back if every receiver is gone.
+    #[total]
+    fn push(&mut self, value: T) -> Result<(), T>
+        ensures {
+            elim result [
+                | Ok _ ↦ (self.old.is_abandoned ≡ false) × (self.new.values ≡ self.old.values ++ [ value ])
+                | Err back ↦ (self.old.is_abandoned ≡ true) × (back ≡ value) × (self.new.values ≡ self.old.values)
+            ]
+        }
+        ensures keeps { self.new.is_abandoned ≡ self.old.is_abandoned }
+    {
+        if self.is_abandoned {
+            return Err(value);
+        }
+        self.values.push_back(value);
+        Ok(())
+    }
+
+    /// Takes the oldest value.
+    #[total]
+    fn pop(&mut self) -> Option<T>
+        ensures {
+            elim result [
+                | None ↦ (self.old.values ≡ []) × (self.new.values ≡ [])
+                | Some value ↦ self.old.values ≡ value ∷ self.new.values
+            ]
+        }
+        ensures keeps { self.new.is_abandoned ≡ self.old.is_abandoned }
+    {
+        self.values.pop_front()
+    }
+
+    /// The last receiver is gone. What is left comes back, to be dropped outside the lock.
+    #[total]
+    fn abandon(&mut self) -> VecDeque<T>
+        ensures { (result ≡ self.old.values) × (self.new.values ≡ []) × (self.new.is_abandoned ≡ true) }
+    {
+        self.is_abandoned = true;
+        std::mem::replace(&mut self.values, VecDeque::new())
+    }
 }
 
 struct Shared<T> {
@@ -41,20 +93,16 @@ struct Shared<T> {
 
 impl<T> Shared<T> {
     /// The caller has taken a permit of `room`. It gets the value back if every receiver has gone since.
-    fn push(&self, value: T) -> Result<(), T> {
-        {
-            let mut queue = self.queue.lock().unwrap();
-            if queue.is_abandoned {
-                return Err(value);
-            }
-            queue.values.push_back(value);
-        }
+    fn push(&self, value: T) -> Result<(), T>
+        ensures { specs.Returns value result }
+    {
+        self.queue.lock().unwrap().push(value)?;
         self.filled.add_permits(1);
         Ok(())
     }
 
     fn pop(&self) -> Option<T> {
-        let value = self.queue.lock().unwrap().values.pop_front();
+        let value = self.queue.lock().unwrap().pop();
         if value.is_some() {
             self.room.add_permits(1);
         }
@@ -115,22 +163,32 @@ pub struct Sender<T> {
 impl<T> Sender<T> {
     /// Waits for room and sends. A call that is dropped before it is ready has sent nothing, and drops the
     /// value with it. To keep the value, use `try_send`.
-    pub async fn send(&self, value: T) -> Result<(), SendError<T>> {
+    pub async fn send(&self, value: T) -> Result<(), SendError<T>>
+        ensures { specs.SendReturns value result }
+    {
         match self.shared.room.acquire().await {
             Ok(permit) => permit.forget(),
             Err(_) => return Err(SendError(value)),
         }
-        self.shared.push(value).map_err(SendError)
+        match self.shared.push(value) {
+            Ok(()) => Ok(()),
+            Err(value) => Err(SendError(value)),
+        }
     }
 
     /// Sends if there is room now.
-    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>>
+        ensures { specs.TrySendReturns value result }
+    {
         match self.shared.room.try_acquire() {
             Ok(permit) => permit.forget(),
             Err(TryAcquireError::NoPermits) => return Err(TrySendError::Full(value)),
             Err(TryAcquireError::Closed) => return Err(TrySendError::Closed(value)),
         }
-        self.shared.push(value).map_err(TrySendError::Closed)
+        match self.shared.push(value) {
+            Ok(()) => Ok(()),
+            Err(value) => Err(TrySendError::Closed(value)),
+        }
     }
 }
 
@@ -190,11 +248,7 @@ impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         if self.shared.receivers.fetch_sub(1, Ordering::SeqCst) == 1 {
             // Nobody can receive what is left, so it is dropped now, outside the lock.
-            let left = {
-                let mut queue = self.shared.queue.lock().unwrap();
-                queue.is_abandoned = true;
-                std::mem::take(&mut queue.values)
-            };
+            let left = self.shared.queue.lock().unwrap().abandon();
             drop(left);
             self.shared.room.close();
         }

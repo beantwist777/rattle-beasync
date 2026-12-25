@@ -13,18 +13,23 @@ use std::time::Instant;
 
 use crate::epoll::{Epoll, Event, Interest, ALARM_TOKEN};
 
+ghost { from Rattle.std.specs.Collections.BTree use entries, lookup, values };
+ghost { from Rattle.std.specs.System.Time use instant };
+
 /// The longest wait that Linux takes, in milliseconds.
 const MAX_WAIT: u128 = i32::MAX as u128;
 
 pub(crate) struct Reactor {
     epoll: Epoll,
+    /// The time that deadlines count from.
+    start: Instant,
     next_id: AtomicU64,
     state: Mutex<State>,
 }
 
 struct State {
-    /// By deadline, and by id where two are equal.
-    timers: BTreeMap<(Instant, u64), Waker>,
+    /// By deadline, in nanoseconds after the start of the reactor, and by id where two are equal.
+    timers: BTreeMap<(u128, u64), Waker>,
     sources: BTreeMap<u64, Source>,
     is_closed: bool,
 }
@@ -42,16 +47,73 @@ pub(crate) enum Direction {
     Write,
 }
 
+impl State {
+    /// Takes the timers whose time has come, and says how long to wait for the next one.
+    fn take_due(&mut self, now: u128) -> (Vec<Waker>, Option<u32>)
+        ensures fires { specs.TakesDue now (entries self.old.timers) (entries self.new.timers) result.0 result.1 }
+        ensures keeps { (self.new.sources ≡ self.old.sources) × (self.new.is_closed ≡ self.old.is_closed) }
+    {
+        let mut due = Vec::new();
+        while !self.timers.is_empty() {
+            let Some((&(deadline, _), _)) = self.timers.first_key_value() else {
+                break;
+            };
+            if deadline > now {
+                return (due, Some(millis_until(now, deadline)));
+            }
+            if let Some((_, waker)) = self.timers.pop_first() {
+                due.push(waker);
+            }
+        }
+        (due, None)
+    }
+
+    /// Sets a timer, new or not, and gives back its old waker. `true` says that it is the next one to fire.
+    fn set_timer(&mut self, deadline: u128, id: u64, waker: Waker) -> (Option<Waker>, bool)
+        ensures sets { lookup (specs.timer_cmp (deadline, id)) (entries self.new.timers) ≡ Some waker }
+        ensures others {
+            (other : ℕ × ℕ) → (other ≡ (deadline, id) → ⊥)
+            → lookup (specs.timer_cmp other) (entries self.new.timers) ≡ lookup (specs.timer_cmp other) (entries self.old.timers)
+        }
+        ensures had { result.0 ≡ lookup (specs.timer_cmp (deadline, id)) (entries self.old.timers) }
+        ensures is_next { result.1 ≡ true → specs.IsFirst (deadline, id) (entries self.new.timers) }
+    {
+        let old = self.timers.insert((deadline, id), waker);
+        let is_next = match self.timers.first_key_value() {
+            Some((&(first, first_id), _)) => first == deadline && first_id == id,
+            None => false,
+        };
+        (old, is_next)
+    }
+}
+
 impl Source {
-    fn waiters(&mut self, direction: Direction) -> &mut BTreeMap<u64, Waker> {
+    #[total]
+    fn waiters(&mut self, direction: Direction) -> &mut BTreeMap<u64, Waker>
+        ensures { specs.LendsWaiters direction self.old self.new result }
+    {
         match direction {
             Direction::Read => &mut self.readers,
             Direction::Write => &mut self.writers,
         }
     }
 
-    fn interest(&self) -> Interest {
+    /// It asks for an event exactly where someone waits.
+    #[total]
+    fn interest(&self) -> Interest
+        ensures {
+            (result.reads ≡ not (eqb (length (entries self.now.readers)) 0))
+            × (result.writes ≡ not (eqb (length (entries self.now.writers)) 0))
+        }
+    {
         Interest { reads: !self.readers.is_empty(), writes: !self.writers.is_empty() }
+    }
+
+    /// Takes the wakers of all that wait in this direction.
+    fn take(&mut self, direction: Direction, woken: &mut Vec<Waker>)
+        ensures { specs.TakesWaiters direction self.old self.new woken.old woken.new }
+    {
+        take_wakers(self.waiters(direction), woken);
     }
 }
 
@@ -59,6 +121,7 @@ impl Reactor {
     pub(crate) fn start() -> io::Result<Arc<Reactor>> {
         let reactor = Arc::new(Reactor {
             epoll: Epoll::new()?,
+            start: Instant::now(),
             next_id: AtomicU64::new(ALARM_TOKEN + 1),
             state: Mutex::new(State { timers: BTreeMap::new(), sources: BTreeMap::new(), is_closed: false }),
         });
@@ -77,6 +140,14 @@ impl Reactor {
         self.next_id.fetch_add(1, Ordering::SeqCst)
     }
 
+    /// How long after the start of the reactor `time` is, or 0 if it was before.
+    #[total]
+    fn nanos_at(&self, time: Instant) -> u128
+        ensures { result ≡ instant time - instant self.now.start }
+    {
+        time.saturating_duration_since(self.start).as_nanos()
+    }
+
     fn run(&self) {
         while let Some(timeout) = self.fire_timers() {
             match self.epoll.wait(timeout) {
@@ -93,25 +164,13 @@ impl Reactor {
     /// Wakes every timer whose time has come, and says how long to wait for the next one. `None` ends the
     /// thread, and `Some(None)` is a wait with no end.
     fn fire_timers(&self) -> Option<Option<u32>> {
-        let now = Instant::now();
-        let mut due = Vec::new();
-        let timeout = {
+        let now = self.nanos_at(Instant::now());
+        let (due, timeout) = {
             let mut state = self.state.lock().unwrap();
             if state.is_closed {
                 return None;
             }
-            loop {
-                let next = state.timers.first_key_value().map(|(key, _)| *key);
-                match next {
-                    Some(key) if key.0 <= now => {
-                        if let Some(waker) = state.timers.remove(&key) {
-                            due.push(waker);
-                        }
-                    }
-                    Some(key) => break Some(millis_until(now, key.0)),
-                    None => break None,
-                }
-            }
+            state.take_due(now)
         };
         for waker in due {
             waker.wake();
@@ -129,18 +188,18 @@ impl Reactor {
                 return;
             };
             if event.reads {
-                take_wakers(&mut source.readers, &mut woken);
+                source.take(Direction::Read, &mut woken);
             }
             if event.writes {
-                take_wakers(&mut source.writers, &mut woken);
+                source.take(Direction::Write, &mut woken);
             }
             let interest = source.interest();
             if (interest.reads || interest.writes)
                 && self.epoll.arm(source.descriptor, event.token, interest).is_err()
             {
                 // Nobody would wake them again, so let their next call to the socket report the fault.
-                take_wakers(&mut source.readers, &mut woken);
-                take_wakers(&mut source.writers, &mut woken);
+                source.take(Direction::Read, &mut woken);
+                source.take(Direction::Write, &mut woken);
             }
         }
         for waker in woken {
@@ -152,12 +211,8 @@ impl Reactor {
 
     /// Sets the waker of a timer, new or not. The thread is told only if this is now the next one to fire.
     pub(crate) fn set_timer(&self, deadline: Instant, id: u64, waker: Waker) {
-        let (old, is_next) = {
-            let mut state = self.state.lock().unwrap();
-            let old = state.timers.insert((deadline, id), waker);
-            let next = state.timers.first_key_value().map(|(key, _)| key.1);
-            (old, next == Some(id))
-        };
+        let deadline = self.nanos_at(deadline);
+        let (old, is_next) = self.state.lock().unwrap().set_timer(deadline, id, waker);
         if is_next && old.is_none() {
             self.epoll.ring();
         }
@@ -165,6 +220,7 @@ impl Reactor {
     }
 
     pub(crate) fn remove_timer(&self, deadline: Instant, id: u64) {
+        let deadline = self.nanos_at(deadline);
         let waker = self.state.lock().unwrap().timers.remove(&(deadline, id));
         drop(waker);
     }
@@ -238,16 +294,20 @@ impl Reactor {
     }
 }
 
-fn take_wakers(waiters: &mut BTreeMap<u64, Waker>, woken: &mut Vec<Waker>) {
+fn take_wakers(waiters: &mut BTreeMap<u64, Waker>, woken: &mut Vec<Waker>)
+    ensures { (entries waiters.new ≡ []) × (woken.new ≡ woken.old ++ values (entries waiters.old)) }
+{
     while let Some((_, waker)) = waiters.pop_first() {
         woken.push(waker);
     }
 }
 
 /// Rounded up, so that the thread doesn't spin through the last millisecond before a deadline.
-fn millis_until(now: Instant, deadline: Instant) -> u32 {
-    let nanos = deadline.saturating_duration_since(now).as_nanos();
-    nanos.div_ceil(1_000_000).min(MAX_WAIT) as u32
+#[total]
+fn millis_until(now: u128, deadline: u128) -> u32
+    ensures { result ≡ specs.wait_millis now deadline }
+{
+    deadline.saturating_sub(now).div_ceil(1_000_000).min(MAX_WAIT) as u32
 }
 
 /// A descriptor's place in the epoll set, which it leaves on drop. Its owner has to drop it before it

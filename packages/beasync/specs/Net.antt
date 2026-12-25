@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Net ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beasync.types use net-Attempt
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian
+from Rattle.std.specs.System.Net use SocketV4, SocketV6, of_octets
+from RattleGenerated.Prelude use Err, List, Result, [], ℕ, ◌≡◌, ◌∷◌
+from native.List use drop, take
+
+-- ---- Calls on a socket. An error is the number that Linux gives it, and 4 is EINTR.
+
+abbrev pub Sorts : {T : Type 0} → Result T ℕ → net-Attempt T → Type 0
+Sorts outcome (net-Attempt.Done kept) = (kept ≡ outcome) × (outcome ≡ Err 4 → ⊥)
+Sorts outcome net-Attempt.Again = outcome ≡ Err 4
+Sorts outcome net-Attempt.Blocks = (error : ℕ) × (outcome ≡ Err error) × (error ≡ 4 → ⊥)
+
+-- ---- Addresses. The port and the address are in the order of the network.
+
+abbrev pub part : (start count : ℕ) → List ℕ → List ℕ
+part start count bytes = take count (drop start bytes)
+
+-- A `struct sockaddr_in`. AF_INET is 2.
+abbrev pub IsSocketV4 : SocketV4 → List ℕ → Type 0
+IsSocketV4 address bytes =
+    (part 0 2 bytes ≡ little_endian 2 2)
+    × (part 2 2 bytes ≡ big_endian 2 address.port)
+    × (of_octets (part 4 4 bytes) ≡ address.ip)
+    × (drop 8 bytes ≡ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ [])
+
+-- A `struct sockaddr_in6`. AF_INET6 is 10.
+abbrev pub IsSocketV6 : SocketV6 → List ℕ → Type 0
+IsSocketV6 address bytes =
+    (part 0 2 bytes ≡ little_endian 2 10)
+    × (part 2 2 bytes ≡ big_endian 2 address.port)
+    × (part 4 4 bytes ≡ little_endian 4 address.flowinfo)
+    × (of_octets (part 8 16 bytes) ≡ address.ip)
+    × (drop 24 bytes ≡ little_endian 4 address.scope_id)

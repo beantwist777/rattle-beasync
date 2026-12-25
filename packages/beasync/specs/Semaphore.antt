@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Semaphore ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beasync.specs.Waiting use HasTurn, grants
+from Rattle.beasync.types use sync-semaphore-Closed, sync-semaphore-State, sync-semaphore-TryAcquireError
+from RattleGenerated.Prelude use Err, None, Ok, Option, Poll, Result, Some, [], false, true, ℕ, ⊤, ◌+◌, ◌≡◌
+
+-- The permits that are not out.
+abbrev pub available : sync-semaphore-State → ℕ
+available state = state.permits + grants state.waiters.granted
+
+abbrev pub HasPlace : sync-semaphore-State → Option ℕ → Type 0
+HasPlace _ None = ⊤
+HasPlace state (Some id) = HasTurn state.waiters id
+
+-- What `Semaphore::try_acquire` does.
+abbrev pub Takes : (old new : sync-semaphore-State) → Result (Unit {0}) sync-semaphore-TryAcquireError → Type 0
+Takes old new (Ok _) =
+    (old.is_closed ≡ false) × (available old ≡ available new + 1) × (old.waiters.waiting ≡ [])
+Takes old new (Err sync-semaphore-TryAcquireError.NoPermits) =
+    (old.is_closed ≡ false) × (old.permits ≡ 0) × (new ≡ old)
+Takes old new (Err sync-semaphore-TryAcquireError.Closed) = (old.is_closed ≡ true) × (new ≡ old)
+
+-- What one poll does for the caller whose place was `before` and now is `after`.
+abbrev pub Turns : (old new : sync-semaphore-State) (before after : Option ℕ)
+    → Poll (Result (Unit {0}) sync-semaphore-Closed)
+    → Type 0
+Turns old new before after (Poll.Ready (Ok _)) =
+    (old.is_closed ≡ false) × (after ≡ None) × (available old ≡ available new + 1)
+    -- A newcomer goes ahead only if nobody waits.
+    × (before ≡ None → old.waiters.waiting ≡ [])
+Turns old new _ after (Poll.Ready (Err _)) =
+    (old.is_closed ≡ true) × (after ≡ None) × (available new ≡ available old)
+Turns old new before after Poll.Pending =
+    (old.is_closed ≡ false) × (available new ≡ available old) × (HasPlace old before → HasPlace new after)

@@ -8,7 +8,9 @@ use std::task::{Context, Poll, Wake, Waker};
 /// Runs `future` on this thread until it is ready, and sleeps while it is pending.
 ///
 /// It needs no `Runtime`. Inside a task it would hold up a worker thread, so await there instead.
-pub fn block_on<F: Future>(future: F) -> F::Output {
+pub fn block_on<F: Future>(future: F) -> F::Output
+    ensures { specs.IsFresh F-Future future → specs.Gives F-Future future result }
+{
     let signal = Arc::new(Signal { is_set: Mutex::new(false), changed: Condvar::new() });
     let waker = Waker::from(signal.clone());
     let mut context = Context::from_waker(&waker);

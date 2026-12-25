@@ -1,0 +1,9 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Scheduling ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use None, Option, Some, cond, eqb, ℕ
+
+-- The phases of a task are 0 idle, 1 queued, 2 running, 3 woken while it runs, and 4 finished. Only an idle
+-- task goes to the queue, so it is there at most once, and only a running one has to remember the wake.
+abbrev pub after_wake : ℕ → Option ℕ
+after_wake phase = cond (eqb phase 0) (Some 1) (cond (eqb phase 2) (Some 3) None)

@@ -1,0 +1,65 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Waiting ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beasync.types use wait_queue-WaitQueue, wait_queue-Waiter
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.core.types use task-Waker
+from Rattle.std.specs.Collections.BTree use BTreeMap, Each, entries, has
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, length, true, ℕ, ⊤, ◌+◌, ◌<◌, ◌||◌, ◌≡◌, ◌⊎◌, ◌∷◌
+from native.List use get_elem?
+from std.List use map
+
+abbrev pub Waker : Type 0
+Waker = task-Waker λ _. Unit {0}
+
+-- ---- The line of those who wait
+
+abbrev pub ids : List wait_queue-Waiter → List ℕ
+ids waiting = map (λ (waiter : wait_queue-Waiter). waiter.id) waiting
+
+-- Each came after the one before it, and all of them before `next`.
+abbrev pub Rise : List ℕ → (next : ℕ) → Type 0
+Rise [] _ = ⊤
+Rise (first ∷ rest) next = (first < next) × Each (λ later. first < later) rest × Rise rest next
+
+abbrev pub IsIn : ℕ → List ℕ → Type 0
+IsIn _ [] = ⊥
+IsIn id (first ∷ rest) = (id ≡ first) ⊎ IsIn id rest
+
+abbrev pub without : ℕ → List ℕ → List ℕ
+without _ [] = []
+without id (first ∷ rest) = cond (eqb first id) rest (first ∷ without id rest)
+
+-- Where `id` stands in `line`.
+abbrev pub FindsPlace : (id : ℕ) (line : List ℕ) → Option ℕ → Type 0
+FindsPlace id line None = IsIn id line → ⊥
+FindsPlace id line (Some place) = get_elem? line place ≡ Some id
+
+-- ---- The grants that nobody has taken yet
+
+abbrev pub is_granted : BTreeMap ℕ (Unit {0}) → ℕ → Bool
+is_granted granted id = has (nat_cmp id) granted
+
+abbrev pub grants : BTreeMap ℕ (Unit {0}) → ℕ
+grants granted = length (entries granted)
+
+-- ---- The queue
+
+-- `id` waits in line, or its grant waits for it.
+abbrev pub HasTurn : wait_queue-WaitQueue → ℕ → Type 0
+HasTurn queue id = IsIn id (ids queue.waiting) ⊎ (is_granted queue.granted id ≡ true)
+
+-- Nobody lost a place, and nobody came by one.
+abbrev pub KeepsTurns : (old new : wait_queue-WaitQueue) → Type 0
+KeepsTurns old new = (id : ℕ) → (HasTurn old id → HasTurn new id) × (HasTurn new id → HasTurn old id)
+
+-- The first in line got a grant, if there is one, and its waker comes back.
+abbrev pub GrantsFirst : (old new : wait_queue-WaitQueue) → Option Waker → Type 0
+GrantsFirst old new None = (old.waiting ≡ []) × (new ≡ old)
+GrantsFirst old new (Some waker) =
+    (first : wait_queue-Waiter)
+    × (old.waiting ≡ first ∷ new.waiting)
+    × (waker ≡ first.waker)
+    × ((id : ℕ) → is_granted new.granted id ≡ (eqb id first.id || is_granted old.granted id))
+    × (grants new.granted ≡ grants old.granted + 1)

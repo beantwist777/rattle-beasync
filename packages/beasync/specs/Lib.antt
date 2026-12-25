@@ -1,0 +1,67 @@
+from RattleGenerated.Prelude use ThisTarget
+mod specs ⦃this_target : ThisTarget⦄ where
+
+pub mod Channel
+pub mod Combinators
+pub mod Net
+pub mod Oneshot
+pub mod Reactor
+pub mod Scheduling
+pub mod Semaphore
+pub mod Waiting
+pub from Channel use *
+pub from Combinators use *
+pub from Net use *
+pub from Oneshot use *
+pub from Reactor use *
+pub from Scheduling use *
+pub from Semaphore use *
+pub from Waiting use *
+
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.Int.Duration use nanos
+from Rattle.std.specs.System.Time use instant
+from Rattle.std.types use time-instant-Instant as Instant
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, cond, eqb, false, min, not, pos, true, ℕ, ℤ, ◌++◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌⊎◌, ◌≡◌, ◌<ℤ◌, ◌≤ℤ◌, ◌-ℤ◌
+
+-- ---- Answers of Linux
+
+-- A system call answers an error as a number from -4095 to -1.
+abbrev pub IsError : ℤ → Type 0
+IsError answer = (pos 0 -ℤ pos 4095 ≤ℤ answer) × (answer <ℤ pos 0)
+
+-- ---- Epoll
+
+-- A `struct epoll_event` on x86-64: the events in 4 bytes, then the token in 8, with no gap.
+abbrev pub event_bytes : (events token : ℕ) → List ℕ
+event_bytes events token = little_endian 4 events ++ little_endian 8 token
+
+-- EPOLLIN, EPOLLRDHUP, EPOLLERR, or EPOLLHUP is set.
+abbrev pub lets_read : (events : ℕ) → Bool
+lets_read events = not (eqb (bit_and events 8217) 0)
+
+-- EPOLLOUT, EPOLLERR, or EPOLLHUP is set.
+abbrev pub lets_write : (events : ℕ) → Bool
+lets_write events = not (eqb (bit_and events 28) 0)
+
+-- EPOLLONESHOT, with EPOLLIN and EPOLLRDHUP for a reader and EPOLLOUT for a writer.
+abbrev pub asked_events : (reads writes : Bool) → ℕ
+asked_events reads writes = 1073741824 + cond reads 8193 0 + cond writes 4 0
+
+-- ---- Time
+
+-- `None` is a time past what the clock can count.
+abbrev pub never_comes : Option Instant → Bool
+never_comes None = true
+never_comes (Some _) = false
+
+abbrev pub IsTickAfter : (due period next : ℕ) → Type 0
+IsTickAfter due period next = (count : ℕ) × (next ≡ due + period * (count + 1))
+
+-- The first time after `now` that is a whole number of periods, and at least one, after `due`.
+abbrev pub IsNextTick : (due period now next : ℕ) → Type 0
+IsNextTick due period now next =
+    IsTickAfter due period next
+    × (now < next)
+    × ((next ≡ due + period) ⊎ (next ≤ now + period))

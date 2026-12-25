@@ -4,9 +4,11 @@ use std::io::{self, Read, Write};
 use std::net::{self, Shutdown, SocketAddr};
 use std::os::fd::AsRawFd;
 
-use crate::net::{connecting, when_ready};
+use crate::net::{connecting, Attempt};
 use crate::reactor::{Direction, Registration};
 use crate::runtime::Handle;
+
+ghost { from Rattle.std.specs.System.Io.Streams use AtMost };
 
 /// Accepts TCP connections.
 pub struct TcpListener {
@@ -27,7 +29,7 @@ impl TcpListener {
 
     /// Waits for the next connection, and gives it with the address of its peer.
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
-        let (socket, peer) = when_ready(&self.registration, Direction::Read, || self.socket.accept()).await?;
+        let (socket, peer) = when_ready!(self.registration, Direction::Read, self.socket.accept())?;
         socket.set_nonblocking(true)?;
         Ok((TcpStream::new(&self.handle, socket)?, peer))
     }
@@ -70,8 +72,10 @@ impl TcpStream {
     }
 
     /// Reads what is there, at least one byte, and gives the count. 0 means that the peer has ended its side.
-    pub async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        when_ready(&self.registration, Direction::Read, || (&self.socket).read(buffer)).await
+    pub async fn read(&self, buffer: &mut [u8]) -> io::Result<usize>
+        ensures { AtMost buffer.old result }
+    {
+        when_ready!(self.registration, Direction::Read, (&self.socket).read(buffer))
     }
 
     /// Fills `buffer`. If the peer ends its side before that, it is an error of the kind `UnexpectedEof`.
@@ -90,8 +94,10 @@ impl TcpStream {
     }
 
     /// Writes some of `bytes`, and gives the count.
-    pub async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        when_ready(&self.registration, Direction::Write, || (&self.socket).write(bytes)).await
+    pub async fn write(&self, bytes: &[u8]) -> io::Result<usize>
+        ensures { AtMost bytes.now result }
+    {
+        when_ready!(self.registration, Direction::Write, (&self.socket).write(bytes))
     }
 
     /// Writes all of `bytes`. If it is dropped before it is ready, the peer may have got a part.

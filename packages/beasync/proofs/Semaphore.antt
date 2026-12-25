@@ -1,0 +1,136 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Semaphore ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.beasync.crate.needs use
+    sync-semaphore-impl-State-add-loop-left-preserved-goal,
+    sync-semaphore-impl-State-add-returns-clause-first_come-goal,
+    sync-semaphore-impl-State-leave-returns-clause-others-goal,
+    sync-semaphore-impl-State-poll_turn-returns-else-waiter-clause-others-goal,
+    sync-semaphore-impl-State-poll_turn-returns-else-waiter-clause-outcome-goal,
+    sync-semaphore-impl-State-poll_turn-returns-then-is_closed-clause-others-goal
+from Rattle.beasync.crate.proofs.Lists use drop-next, drop-past
+from Rattle.beasync.crate.proofs.Waiting use turns-granted, turns-joined, turns-left
+from Rattle.beasync.specs.Semaphore use Takes
+from Rattle.beasync.specs.Waiting use GrantsFirst, HasTurn
+from Rattle.beasync.types use sync-semaphore-State, wait_queue-WaitQueue
+from RattleGenerated.Prelude use [], inl, inr, length, ◌++◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌, ◌∷◌
+from native.List use drop, length-append
+from std.Path use subst, sym, ◌∙◌
+
+pub sync-semaphore-impl-State-add-loop-left-preserved {𝓁} : sync-semaphore-impl-State-add-loop-left-preserved-goal {𝓁}
+sync-semaphore-impl-State-add-loop-left-preserved known =
+    let start = known.args.self.old.waiters in
+    let queue = known.loop-left.self-waiters in
+    let next = known.borrow-grant_next.new in
+    let given = known.loop-left.invariant in
+    let left = known.loop-left.left in
+    let granted =
+      subst (GrantsFirst queue next) known.in-Some.is
+        known.grant_next.ensures.first in
+    let step : known.args.count - known.left.result ≡ suc (known.args.count - left) =
+      omega only (known.left.is, known.sub-left.passed, given.0) in
+    let front : granted.0 ∷ next.waiting ≡ drop (known.args.count - left) start.waiting =
+      grind_qf only (granted.1, given.2) in
+    let turns = turns-granted queue next granted.0 granted.1 granted.3 in
+    let sizes : length queue.waiting ≡ length next.waiting + 1 = grind_qf only granted.1 in
+    let woken : length known.borrow-push.new ≡ length known.loop-left.woken + 1 =
+      grind_qf only
+        (known.push.ensures.value, length-append known.loop-left.woken (known.in-Some.field-0 ∷ [])) in
+    (omega only (known.left.is, given.0),
+      omega only (known.left.is, known.sub-left.passed, given.1, granted.4),
+      rw step (drop-next start.waiting (known.args.count - left) granted.0 next.waiting front),
+      omega only (sizes, woken, given.3),
+      λ id. ((λ turn. (turns id).0 ((given.4 id).0 turn)), λ turn. (given.4 id).1 ((turns id).1 turn)))
+
+pub sync-semaphore-impl-State-add-returns-clause-first_come {𝓁} : sync-semaphore-impl-State-add-returns-clause-first_come-goal {𝓁}
+sync-semaphore-impl-State-add-returns-clause-first_come known =
+    let start = known.args.self.old.waiters in
+    let queue = known.loop-left.self-waiters in
+    let given = known.loop-left.invariant in
+    let count = known.args.count in
+    elim known.after-loop-left.branch [
+      | inl way ↦
+          let none =
+            subst (GrantsFirst queue way.borrow-grant_next.new)
+              way.in-None.is way.grant_next.ensures.first in
+          let ended : [] ≡ drop (count - known.loop-left.left) start.waiting = grind_qf only (none.0, given.2) in
+          let past = drop-past start.waiting (count - known.loop-left.left) count omega ended in
+          grind_qf only (known.end-self, way.self-waiters-is, none.0, none.1, past)
+      | inr way ↦
+          let all : count - known.loop-left.left ≡ count = omega only way.loop-left-test.is in
+          grind_qf only (known.end-self, way.self-waiters-is, given.2, all)
+    ]
+
+pub sync-semaphore-impl-State-leave-returns-clause-others {𝓁} : sync-semaphore-impl-State-leave-returns-clause-others-goal {𝓁}
+sync-semaphore-impl-State-leave-returns-clause-others known =
+    λ other apart turn.
+      let old = known.args.self.old.waiters in
+      let taken = known.take_grant-had_grant.ensures in
+      let removed = known.remove-old.ensures in
+      let stays =
+        turns-left old known.borrow-take_grant.new known.borrow-remove.new known.args.id taken.uses
+          taken.keeps removed.leaves removed.keeps other apart turn in
+      elim known.if-had_grant.branch [
+        | inl way ↦ subst (λ (state : sync-semaphore-State). HasTurn state.waiters other)
+            (sym (known.end-self ∙ way.self-is)) ((way.add-woken.ensures.stands other).0 stays)
+        | inr way ↦ subst (λ (state : sync-semaphore-State). HasTurn state.waiters other)
+            (sym (known.end-self ∙ way.self-is)) stays
+      ]
+
+pub sync-semaphore-impl-State-poll_turn-returns-then-is_closed-clause-others {𝓁} : sync-semaphore-impl-State-poll_turn-returns-then-is_closed-clause-others-goal {𝓁}
+sync-semaphore-impl-State-poll_turn-returns-then-is_closed-clause-others known =
+    λ other apart turn.
+      let old = known.args.self.old.waiters in
+      let taken = known.take_grant-has_grant.ensures in
+      let removed = known.remove.ensures in
+      let other_id : other ≡ known.in-Some.field-0 → ⊥ = λ same. apart (grind_qf only (known.in-Some.is, same)) in
+      let stays =
+        turns-left old known.borrow-take_grant.new known.borrow-remove.new known.in-Some.field-0 taken.uses
+          taken.keeps removed.leaves removed.keeps other other_id turn in
+      grind_qf
+
+pub sync-semaphore-impl-State-poll_turn-returns-else-waiter-clause-outcome {𝓁} : sync-semaphore-impl-State-poll_turn-returns-else-waiter-clause-outcome-goal {𝓁}
+sync-semaphore-impl-State-poll_turn-returns-else-waiter-clause-outcome known =
+    let tried = known.try_take.ensures.outcome in
+    elim known.match-try_take.branch [
+      | inl way ↦
+          let taken = subst (Takes known.args.self.old known.borrow-try_take.new) way.in-Ok.is tried in
+          grind_qf
+      | inr way ↦
+          let taken = subst (Takes known.args.self.old known.borrow-try_take.new) way.in-Err.is tried in
+          elim way.match-try_take-in-Err.branch [
+            | inl closed ↦ grind_qf
+            | inr waits ↦
+                let joined =
+                  turns-joined known.borrow-try_take.new.waiters waits.borrow-enqueue.new
+                    (record { id = waits.enqueue.result; waker = waits.clone.result })
+                    waits.enqueue.ensures.joins waits.enqueue.ensures.keeps in
+                let has = joined.1 in
+                grind_qf
+          ]
+    ]
+
+pub sync-semaphore-impl-State-poll_turn-returns-else-waiter-clause-others {𝓁} : sync-semaphore-impl-State-poll_turn-returns-else-waiter-clause-others-goal {𝓁}
+sync-semaphore-impl-State-poll_turn-returns-else-waiter-clause-others known =
+    λ id apart turn.
+      let same : known.borrow-try_take.new.waiters ≡ known.args.self.old.waiters = known.try_take.ensures.keeps.0 in
+      let turn_then : HasTurn known.borrow-try_take.new.waiters id =
+        subst (λ (queue : wait_queue-WaitQueue). HasTurn queue id) (sym same) turn in
+      let now : known.args.self.new.waiters ≡ known.match-try_take.self-waiters = grind_qf only known.end-self in
+      subst (λ (queue : wait_queue-WaitQueue). HasTurn queue id) (sym now)
+        (elim known.match-try_take.branch [
+          | inl way ↦ subst (λ (queue : wait_queue-WaitQueue). HasTurn queue id) (sym way.self-waiters-is) turn_then
+          | inr way ↦ subst (λ (queue : wait_queue-WaitQueue). HasTurn queue id) (sym way.self-waiters-is)
+              (elim way.match-try_take-in-Err.branch [
+                | inl closed ↦
+                    subst (λ (queue : wait_queue-WaitQueue). HasTurn queue id) (sym closed.self-waiters-is) turn_then
+                | inr waits ↦
+                    let joined =
+                      turns-joined known.borrow-try_take.new.waiters waits.borrow-enqueue.new
+                        (record { id = waits.enqueue.result; waker = waits.clone.result })
+                        waits.enqueue.ensures.joins waits.enqueue.ensures.keeps in
+                    subst (λ (queue : wait_queue-WaitQueue). HasTurn queue id) (sym waits.self-waiters-is)
+                      (joined.0 id turn_then)
+              ])
+        ])

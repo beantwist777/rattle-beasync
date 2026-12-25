@@ -7,7 +7,11 @@ use std::os::fd::{FromRawFd, OwnedFd};
 const MAX_ERROR: isize = 4095;
 
 /// The answer of a system call, or the error it stands for.
-pub(crate) fn checked(answer: isize) -> io::Result<isize> {
+#[total]
+pub(crate) fn checked(answer: isize) -> io::Result<isize>
+    ensures accepts { (value : ℤ) → result ≡ Ok value → (value ≡ answer) × ((answer <ℤ pos 0 -ℤ pos 4095) ⊎ (pos 0 ≤ℤ answer)) }
+    ensures refuses { (error : _) → result ≡ Err error → specs.IsError answer }
+{
     if answer < 0 && answer >= -MAX_ERROR {
         return Err(io::Error::from_raw_os_error(-answer as i32));
     }
